@@ -79,7 +79,7 @@ WORKERS="${WORKERS:-4}"
 IMGSZ="${IMGSZ:-640}"
 DEVICE="${DEVICE:-0}"
 OPTIMIZER="${OPTIMIZER:-AdamW}"
-TRAIN_HEAD_ONLY="${TRAIN_HEAD_ONLY:-true}"
+TRAIN_HEAD_ONLY="${TRAIN_HEAD_ONLY:-false}"
 FREEZE_BN="${FREEZE_BN:-true}"
 ATTACK_THROUGH_PREPROCESS="${ATTACK_THROUGH_PREPROCESS:-false}"
 ATTACK_WEIGHTS="${ATTACK_WEIGHTS:-current}"
@@ -93,12 +93,12 @@ RESUME="${RESUME:-}"
 # Reproducibility seed (leave unset to inherit default cfg.seed; set explicitly e.g. SEED=0 to override)
 SEED="${SEED:-}"
 EVAL_ONLY="${EVAL_ONLY:-false}"
-EVAL_EPOCH0="${EVAL_EPOCH0:-false}"
 
 # Stage-specific settings
 if [[ "$STAGE" -eq 1 ]]; then
-  EPOCHS="${EPOCHS:-3}"
-  LR0="${LR0:-1e-6}"
+  EVAL_EPOCH0="${EVAL_EPOCH0:-true}"
+  EPOCHS="${EPOCHS:-5}"
+  LR0="${LR0:-5e-6}"
   LRF="${LRF:-1.0}"
   WARMUP_EPOCHS="${WARMUP_EPOCHS:-0.0}"
   WARMUP_BIAS_LR="${WARMUP_BIAS_LR:-0.0}"
@@ -121,15 +121,16 @@ if [[ "$STAGE" -eq 1 ]]; then
   JOB_NAME="${JOB_NAME:-stage1_clean_finetune}"
   NAME="${NAME:-${JOB_NAME}_${PREPROCESS_MODE}_ep${EPOCHS}}"
 elif [[ "$STAGE" -eq 2 ]]; then
+  EVAL_EPOCH0="${EVAL_EPOCH0:-false}"
   EPOCHS="${EPOCHS:-20}"
-  LR0="${LR0:-1e-5}"
-  LRF="${LRF:-0.01}"
+  LR0="${LR0:-5e-6}"
+  LRF="${LRF:-0.05}"
   WARMUP_EPOCHS="${WARMUP_EPOCHS:-0.0}"
   WARMUP_BIAS_LR="${WARMUP_BIAS_LR:-0.0}"
-  FREEZE_ALL_BN="${FREEZE_ALL_BN:-false}"
-  MOSAIC="${MOSAIC:-1.0}"
-  SCALE="${SCALE:-0.5}"
-  TRANSLATE="${TRANSLATE:-0.1}"
+  FREEZE_ALL_BN="${FREEZE_ALL_BN:-true}"
+  MOSAIC="${MOSAIC:-0.0}"
+  SCALE="${SCALE:-0.3}"
+  TRANSLATE="${TRANSLATE:-0.0}"
   FLIPLR="${FLIPLR:-0.5}"
   FLIPUD="${FLIPUD:-0.0}"
   HSV_H="${HSV_H:-0.015}"
@@ -138,28 +139,21 @@ elif [[ "$STAGE" -eq 2 ]]; then
   MIXUP="${MIXUP:-0.0}"
   CUTMIX="${CUTMIX:-0.0}"
   COPY_PASTE="${COPY_PASTE:-0.0}"
-  CLOSE_MOSAIC="${CLOSE_MOSAIC:-10}"
+  CLOSE_MOSAIC="${CLOSE_MOSAIC:-0}"
   SAVE_PERIOD="${SAVE_PERIOD:--1}"
-  P_CLEAN="${P_CLEAN:-0.65}"
+  P_CLEAN="${P_CLEAN:-0.70}"
   ADAPTIVE_RATIO="${ADAPTIVE_RATIO:-true}"
   TAU="${TAU:-5.0}"
   UPDATE_INTERVAL="${UPDATE_INTERVAL:-5}"
   ATTACK_NAMES="${ATTACK_NAMES:-pgd bim mim worstk}"
-  ATTACK_RATIOS="${ATTACK_RATIOS:-0.12 0.05 0.10 0.08}"
+  ATTACK_RATIOS="${ATTACK_RATIOS:-0.10 0.05 0.08 0.07}"
   EVAL_WEIGHTS="${EVAL_WEIGHTS:-0.20 0.20 0.15 0.15 0.30}"
   JOB_NAME="${JOB_NAME:-stage2_adaptive_at}"
   NAME="${NAME:-${JOB_NAME}_${PREPROCESS_MODE}_ep${EPOCHS}}"
 
-  # If stage1_weights was not explicitly provided, search default Stage 1 location
+  # Skip Stage 1 auto-detection by default; initialize directly from YOLO_WEIGHTS unless STAGE1_WEIGHTS is set
   if [[ -z "$STAGE1_WEIGHTS" ]]; then
-    DEFAULT_S1="$PROJECT/stage1_clean_finetune/weights/best.pt"
-    if [[ -f "$DEFAULT_S1" ]]; then
-      STAGE1_WEIGHTS="$DEFAULT_S1"
-      echo "==> Using detected Stage 1 best.pt: $STAGE1_WEIGHTS"
-    else
-      echo "WARNING: STAGE1_WEIGHTS was not specified and $DEFAULT_S1 was not found." >&2
-      echo "Stage 2 will initialize from --model: $YOLO_WEIGHTS." >&2
-    fi
+    echo "==> Skipping Stage 1 checkpoint; Stage 2 will initialize directly from YOLO_WEIGHTS: $YOLO_WEIGHTS"
   fi
 else
   echo "ERROR: Invalid stage '$STAGE'. Supported stages are 1 or 2." >&2

@@ -17,7 +17,7 @@ from ultralytics.defenses.spatial_transformer import (
     transform_boxes,
 )
 from ultralytics.utils import LOGGER
-from ultralytics.utils.torch_utils import unwrap_model
+from ultralytics.utils.torch_utils import autocast, unwrap_model
 
 
 # Canonical defense preprocessing modes
@@ -371,124 +371,128 @@ def transform_batch_bboxes_for_stn(
     flat_bi = batch_idx.view(-1).long()
     num_boxes = bboxes.shape[0]
 
-    # STN forward matrices [B, 3, 3] mapping rectified -> attack canvas
-    if pred_matrices.ndim == 2:
-        m_pred = pred_matrices.unsqueeze(0).to(device=device, dtype=torch.float32)
-    else:
-        m_pred = pred_matrices.to(device=device, dtype=torch.float32)
-    b_size = m_pred.shape[0]
-
-    # Compute inverse matrices mapping attack canvas -> rectified
-    m_rect = torch.linalg.inv(m_pred)  # [B, 3, 3]
-
-    # Retrieve attack forward matrices A_attack [B, 3, 3] mapping pre-attack -> attack canvas
-    attack_m = batch.get("attack_matrices", batch.get("gt_matrix", None))
-    if attack_m is None:
-        a_attack = torch.eye(3, device=device, dtype=torch.float32).unsqueeze(0).expand(b_size, 3, 3)
-    else:
-        attack_m = attack_m.to(device=device, dtype=torch.float32)
-        if attack_m.ndim == 2:
-            a_attack = attack_m.unsqueeze(0).expand(b_size, 3, 3)
-        elif attack_m.shape[0] != b_size and attack_m.shape[0] == 1:
-            a_attack = attack_m.expand(b_size, 3, 3)
+    # Compute affine coordinate geometry in FP32 outside AMP autocast so bmm/einsum
+    # cannot downcast matrices or corners to bf16/fp16 (which loses precision and
+    # causes scalar type mismatch against float32 mapped_xyxy).
+    with autocast(False, device=device.type):
+        # STN forward matrices [B, 3, 3] mapping rectified -> attack canvas
+        if pred_matrices.ndim == 2:
+            m_pred = pred_matrices.unsqueeze(0).to(device=device, dtype=torch.float32)
         else:
-            a_attack = attack_m
+            m_pred = pred_matrices.to(device=device, dtype=torch.float32)
+        b_size = m_pred.shape[0]
 
-    # Per-box matrices
-    clamped_bi = flat_bi.clamp(0, b_size - 1)
-    m_rect_box = m_rect[clamped_bi]  # [M, 3, 3]
-    a_attack_box = a_attack[clamped_bi]  # [M, 3, 3]
-    m_comb_box = torch.bmm(m_rect_box, a_attack_box)  # [M, 3, 3]
+        # Compute inverse matrices mapping attack canvas -> rectified
+        m_rect = torch.linalg.inv(m_pred)  # [B, 3, 3]
 
-    # Convert clean normalized xywh to pixel coordinates
-    xc = bboxes[:, 0].float() * float(width)
-    yc = bboxes[:, 1].float() * float(height)
-    bw = bboxes[:, 2].float() * float(width)
-    bh = bboxes[:, 3].float() * float(height)
-    x1 = xc - bw / 2.0
-    y1 = yc - bh / 2.0
-    x2 = xc + bw / 2.0
-    y2 = yc + bh / 2.0
-    ones = torch.ones_like(x1)
+        # Retrieve attack forward matrices A_attack [B, 3, 3] mapping pre-attack -> attack canvas
+        attack_m = batch.get("attack_matrices", batch.get("gt_matrix", None))
+        if attack_m is None:
+            a_attack = torch.eye(3, device=device, dtype=torch.float32).unsqueeze(0).expand(b_size, 3, 3)
+        else:
+            attack_m = attack_m.to(device=device, dtype=torch.float32)
+            if attack_m.ndim == 2:
+                a_attack = attack_m.unsqueeze(0).expand(b_size, 3, 3)
+            elif attack_m.shape[0] != b_size and attack_m.shape[0] == 1:
+                a_attack = attack_m.expand(b_size, 3, 3)
+            else:
+                a_attack = attack_m
 
-    # 4 corners in homogeneous coordinates: [M, 4, 3]
-    corners = torch.stack(
-        (
-            torch.stack((x1, y1, ones), dim=-1),
-            torch.stack((x2, y1, ones), dim=-1),
-            torch.stack((x2, y2, ones), dim=-1),
-            torch.stack((x1, y2, ones), dim=-1),
-        ),
-        dim=1,
-    )
+        # Per-box matrices
+        clamped_bi = flat_bi.clamp(0, b_size - 1)
+        m_rect_box = m_rect[clamped_bi]  # [M, 3, 3]
+        a_attack_box = a_attack[clamped_bi]  # [M, 3, 3]
+        m_comb_box = torch.bmm(m_rect_box, a_attack_box)  # [M, 3, 3]
 
-    # Transform corners to attack canvas by A_attack: [M, 4, 3]
-    q = torch.einsum("nij,npj->npi", a_attack_box, corners)
-    qx = q[..., 0]
-    qy = q[..., 1]
+        # Convert clean normalized xywh to pixel coordinates
+        xc = bboxes[:, 0].float() * float(width)
+        yc = bboxes[:, 1].float() * float(height)
+        bw = bboxes[:, 2].float() * float(width)
+        bh = bboxes[:, 3].float() * float(height)
+        x1 = xc - bw / 2.0
+        y1 = yc - bh / 2.0
+        x2 = xc + bw / 2.0
+        y2 = yc + bh / 2.0
+        ones = torch.ones_like(x1)
 
-    # Check whether targets are completely contained within the attack canvas
-    eps = 1e-3
-    unclipped_mask = (
-        (qx >= -eps).all(dim=1)
-        & (qx <= float(width) + eps).all(dim=1)
-        & (qy >= -eps).all(dim=1)
-        & (qy <= float(height) + eps).all(dim=1)
-    )
+        # 4 corners in homogeneous coordinates: [M, 4, 3]
+        corners = torch.stack(
+            (
+                torch.stack((x1, y1, ones), dim=-1),
+                torch.stack((x2, y1, ones), dim=-1),
+                torch.stack((x2, y2, ones), dim=-1),
+                torch.stack((x1, y2, ones), dim=-1),
+            ),
+            dim=1,
+        )
 
-    mapped_xyxy = torch.zeros((num_boxes, 4), device=device, dtype=torch.float32)
-    valid_mask = torch.zeros(num_boxes, device=device, dtype=torch.bool)
+        # Transform corners to attack canvas by A_attack: [M, 4, 3]
+        q = torch.einsum("nij,npj->npi", a_attack_box, corners)
+        qx = q[..., 0]
+        qy = q[..., 1]
 
-    # 1. Unclipped targets: single AABB from combined transform (M_pred)^(-1) @ A_attack
-    if unclipped_mask.any():
-        idx_unc = torch.where(unclipped_mask)[0]
-        r_unc = torch.einsum("nij,npj->npi", m_comb_box[idx_unc], corners[idx_unc])
-        rx1 = r_unc[..., 0].amin(dim=1).clamp(0.0, float(width))
-        ry1 = r_unc[..., 1].amin(dim=1).clamp(0.0, float(height))
-        rx2 = r_unc[..., 0].amax(dim=1).clamp(0.0, float(width))
-        ry2 = r_unc[..., 1].amax(dim=1).clamp(0.0, float(height))
-        val_unc = ((rx2 - rx1) >= min_box_size) & ((ry2 - ry1) >= min_box_size)
-        mapped_xyxy[idx_unc, 0] = rx1
-        mapped_xyxy[idx_unc, 1] = ry1
-        mapped_xyxy[idx_unc, 2] = rx2
-        mapped_xyxy[idx_unc, 3] = ry2
-        valid_mask[idx_unc] = val_unc
+        # Check whether targets are completely contained within the attack canvas
+        eps = 1e-3
+        unclipped_mask = (
+            (qx >= -eps).all(dim=1)
+            & (qx <= float(width) + eps).all(dim=1)
+            & (qy >= -eps).all(dim=1)
+            & (qy <= float(height) + eps).all(dim=1)
+        )
 
-    # 2. Clipped targets: polygon clipped to canvas, then mapped by (M_pred)^(-1) and clipped to rectified canvas
-    if (~unclipped_mask).any():
-        idx_clip = torch.where(~unclipped_mask)[0]
-        w_f, h_f = float(width), float(height)
-        for i in idx_clip:
-            poly_canvas = [(qx[i, k].item(), qy[i, k].item()) for k in range(4)]
-            clipped_canvas = clip_polygon_to_rect(poly_canvas, w_f, h_f)
-            if not clipped_canvas:
-                continue
+        mapped_xyxy = torch.zeros((num_boxes, 4), device=device, dtype=torch.float32)
+        valid_mask = torch.zeros(num_boxes, device=device, dtype=torch.bool)
 
-            # Map visible canvas polygon vertices to rectified coordinates
-            m_r = m_rect_box[i].cpu()
-            rect_poly = []
-            for pt in clipped_canvas:
-                v = torch.tensor([pt[0], pt[1], 1.0], dtype=torch.float32)
-                rv = m_r @ v
-                rect_poly.append((rv[0].item(), rv[1].item()))
+        # 1. Unclipped targets: single AABB from combined transform (M_pred)^(-1) @ A_attack
+        if unclipped_mask.any():
+            idx_unc = torch.where(unclipped_mask)[0]
+            r_unc = torch.einsum("nij,npj->npi", m_comb_box[idx_unc], corners[idx_unc])
+            rx1 = r_unc[..., 0].amin(dim=1).clamp(0.0, float(width))
+            ry1 = r_unc[..., 1].amin(dim=1).clamp(0.0, float(height))
+            rx2 = r_unc[..., 0].amax(dim=1).clamp(0.0, float(width))
+            ry2 = r_unc[..., 1].amax(dim=1).clamp(0.0, float(height))
+            val_unc = ((rx2 - rx1) >= min_box_size) & ((ry2 - ry1) >= min_box_size)
+            mapped_xyxy[idx_unc, 0] = rx1
+            mapped_xyxy[idx_unc, 1] = ry1
+            mapped_xyxy[idx_unc, 2] = rx2
+            mapped_xyxy[idx_unc, 3] = ry2
+            valid_mask[idx_unc] = val_unc
 
-            clipped_rect = clip_polygon_to_rect(rect_poly, w_f, h_f)
-            if not clipped_rect:
-                continue
+        # 2. Clipped targets: polygon clipped to canvas, then mapped by (M_pred)^(-1) and clipped to rectified canvas
+        if (~unclipped_mask).any():
+            idx_clip = torch.where(~unclipped_mask)[0]
+            w_f, h_f = float(width), float(height)
+            for i in idx_clip:
+                poly_canvas = [(qx[i, k].item(), qy[i, k].item()) for k in range(4)]
+                clipped_canvas = clip_polygon_to_rect(poly_canvas, w_f, h_f)
+                if not clipped_canvas:
+                    continue
 
-            rx1 = max(0.0, min(pt[0] for pt in clipped_rect))
-            ry1 = max(0.0, min(pt[1] for pt in clipped_rect))
-            rx2 = min(w_f, max(pt[0] for pt in clipped_rect))
-            ry2 = min(h_f, max(pt[1] for pt in clipped_rect))
+                # Map visible canvas polygon vertices to rectified coordinates
+                m_r = m_rect_box[i].cpu()
+                rect_poly = []
+                for pt in clipped_canvas:
+                    v = torch.tensor([pt[0], pt[1], 1.0], dtype=torch.float32)
+                    rv = m_r @ v
+                    rect_poly.append((rv[0].item(), rv[1].item()))
 
-            if (rx2 - rx1) >= min_box_size and (ry2 - ry1) >= min_box_size:
-                mapped_xyxy[i, 0] = rx1
-                mapped_xyxy[i, 1] = ry1
-                mapped_xyxy[i, 2] = rx2
-                mapped_xyxy[i, 3] = ry2
-                valid_mask[i] = True
+                clipped_rect = clip_polygon_to_rect(rect_poly, w_f, h_f)
+                if not clipped_rect:
+                    continue
 
-    mapped_xyxy = mapped_xyxy.to(dtype=dtype)
+                rx1 = max(0.0, min(pt[0] for pt in clipped_rect))
+                ry1 = max(0.0, min(pt[1] for pt in clipped_rect))
+                rx2 = min(w_f, max(pt[0] for pt in clipped_rect))
+                ry2 = min(h_f, max(pt[1] for pt in clipped_rect))
+
+                if (rx2 - rx1) >= min_box_size and (ry2 - ry1) >= min_box_size:
+                    mapped_xyxy[i, 0] = rx1
+                    mapped_xyxy[i, 1] = ry1
+                    mapped_xyxy[i, 2] = rx2
+                    mapped_xyxy[i, 3] = ry2
+                    valid_mask[i] = True
+
+        mapped_xyxy = mapped_xyxy.to(dtype=dtype)
 
     # Filter invalid / degenerate targets
     if not valid_mask.all():

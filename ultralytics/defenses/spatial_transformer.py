@@ -14,6 +14,7 @@ from torch import nn
 
 from ultralytics.utils import LOGGER
 from ultralytics.utils.patches import torch_load
+from ultralytics.utils.torch_utils import autocast
 
 
 def build_forward_matrix(
@@ -165,51 +166,53 @@ def transform_boxes(
     if boxes.numel() == 0:
         return boxes.clone()
 
-    if matrices.ndim == 2:
-        matrices = matrices.unsqueeze(0).expand(boxes.shape[0], 3, 3)
-    elif matrices.ndim == 3 and matrices.shape[0] == 1 and boxes.shape[0] > 1:
-        matrices = matrices.expand(boxes.shape[0], 3, 3)
+    geom_dtype = boxes.dtype if boxes.dtype in (torch.float32, torch.float64) else torch.float32
+    with autocast(False, device=boxes.device.type):
+        if matrices.ndim == 2:
+            matrices = matrices.unsqueeze(0).expand(boxes.shape[0], 3, 3)
+        elif matrices.ndim == 3 and matrices.shape[0] == 1 and boxes.shape[0] > 1:
+            matrices = matrices.expand(boxes.shape[0], 3, 3)
 
-    matrices = matrices.to(device=boxes.device, dtype=boxes.dtype)
+        matrices = matrices.to(device=boxes.device, dtype=geom_dtype)
 
-    x1 = boxes[:, 0]
-    y1 = boxes[:, 1]
-    x2 = boxes[:, 2]
-    y2 = boxes[:, 3]
-    ones = torch.ones_like(x1)
+        x1 = boxes[:, 0].to(dtype=geom_dtype)
+        y1 = boxes[:, 1].to(dtype=geom_dtype)
+        x2 = boxes[:, 2].to(dtype=geom_dtype)
+        y2 = boxes[:, 3].to(dtype=geom_dtype)
+        ones = torch.ones_like(x1)
 
-    # 4 corners in homogeneous coordinates: [N, 4, 3]
-    corners = torch.stack(
-        (
-            torch.stack((x1, y1, ones), dim=-1),
-            torch.stack((x2, y1, ones), dim=-1),
-            torch.stack((x2, y2, ones), dim=-1),
-            torch.stack((x1, y2, ones), dim=-1),
-        ),
-        dim=1,
-    )
+        # 4 corners in homogeneous coordinates: [N, 4, 3]
+        corners = torch.stack(
+            (
+                torch.stack((x1, y1, ones), dim=-1),
+                torch.stack((x2, y1, ones), dim=-1),
+                torch.stack((x2, y2, ones), dim=-1),
+                torch.stack((x1, y2, ones), dim=-1),
+            ),
+            dim=1,
+        )
 
-    # Transform corners: [N, 4, 3] @ [N, 3, 3]^T -> [N, 4, 3]
-    transformed = torch.einsum("nij,npj->npi", matrices, corners)
-    xy = transformed[..., :2]
+        # Transform corners: [N, 4, 3] @ [N, 3, 3]^T -> [N, 4, 3]
+        transformed = torch.einsum("nij,npj->npi", matrices, corners)
+        xy = transformed[..., :2]
 
-    new_x1 = xy[..., 0].amin(dim=1)
-    new_y1 = xy[..., 1].amin(dim=1)
-    new_x2 = xy[..., 0].amax(dim=1)
-    new_y2 = xy[..., 1].amax(dim=1)
+        new_x1 = xy[..., 0].amin(dim=1)
+        new_y1 = xy[..., 1].amin(dim=1)
+        new_x2 = xy[..., 0].amax(dim=1)
+        new_y2 = xy[..., 1].amax(dim=1)
 
-    if clip:
-        new_x1 = new_x1.clamp(0.0, float(width))
-        new_y1 = new_y1.clamp(0.0, float(height))
-        new_x2 = new_x2.clamp(0.0, float(width))
-        new_y2 = new_y2.clamp(0.0, float(height))
+        if clip:
+            new_x1 = new_x1.clamp(0.0, float(width))
+            new_y1 = new_y1.clamp(0.0, float(height))
+            new_x2 = new_x2.clamp(0.0, float(width))
+            new_y2 = new_y2.clamp(0.0, float(height))
 
-    out = boxes.clone()
-    out[:, 0] = new_x1
-    out[:, 1] = new_y1
-    out[:, 2] = new_x2
-    out[:, 3] = new_y2
-    return out
+        out = boxes.clone()
+        out[:, 0] = new_x1.to(dtype=boxes.dtype)
+        out[:, 1] = new_y1.to(dtype=boxes.dtype)
+        out[:, 2] = new_x2.to(dtype=boxes.dtype)
+        out[:, 3] = new_y2.to(dtype=boxes.dtype)
+        return out
 
 
 def compute_control_points_loss(
@@ -233,33 +236,37 @@ def compute_control_points_loss(
         torch.Tensor: Scalar geometric distance loss.
     """
     device = pred_matrices.device
-    dtype = pred_matrices.dtype
+    geom_dtype = pred_matrices.dtype if pred_matrices.dtype in (torch.float32, torch.float64) else torch.float32
 
     w_f = float(width - 1.0)
     h_f = float(height - 1.0)
 
-    # 5 canonical control points: corners + center
-    pts = torch.tensor(
-        [
-            [0.0, 0.0, 1.0],
-            [w_f, 0.0, 1.0],
-            [w_f, h_f, 1.0],
-            [0.0, h_f, 1.0],
-            [w_f / 2.0, h_f / 2.0, 1.0],
-        ],
-        device=device,
-        dtype=dtype,
-    )  # [5, 3]
+    with autocast(False, device=device.type):
+        pred_m = pred_matrices.to(dtype=geom_dtype)
+        gt_m = gt_matrices.to(device=device, dtype=geom_dtype)
 
-    # Map control points: [B, 5, 2]
-    pred_pts = torch.einsum("bij,pj->bpi", pred_matrices, pts)[..., :2]
-    gt_pts = torch.einsum("bij,pj->bpi", gt_matrices, pts)[..., :2]
+        # 5 canonical control points: corners + center
+        pts = torch.tensor(
+            [
+                [0.0, 0.0, 1.0],
+                [w_f, 0.0, 1.0],
+                [w_f, h_f, 1.0],
+                [0.0, h_f, 1.0],
+                [w_f / 2.0, h_f / 2.0, 1.0],
+            ],
+            device=device,
+            dtype=geom_dtype,
+        )  # [5, 3]
 
-    # Normalize coordinate errors
-    scale = torch.tensor([float(width), float(height)], device=device, dtype=dtype)
-    diff = (pred_pts - gt_pts) / scale  # [B, 5, 2]
-    point_dist = torch.sqrt(torch.sum(diff**2, dim=-1) + 1e-12)  # [B, 5]
-    return point_dist.mean()
+        # Map control points: [B, 5, 2]
+        pred_pts = torch.einsum("bij,pj->bpi", pred_m, pts)[..., :2]
+        gt_pts = torch.einsum("bij,pj->bpi", gt_m, pts)[..., :2]
+
+        # Normalize coordinate errors
+        scale = torch.tensor([float(width), float(height)], device=device, dtype=geom_dtype)
+        diff = (pred_pts - gt_pts) / scale  # [B, 5, 2]
+        point_dist = torch.sqrt(torch.sum(diff**2, dim=-1) + 1e-12)  # [B, 5]
+        return point_dist.mean()
 
 
 def compute_validity_mask(
@@ -285,32 +292,36 @@ def compute_validity_mask(
     """
     batch_size = gt_matrices.shape[0]
     device = gt_matrices.device
-    dtype = gt_matrices.dtype
+    geom_dtype = gt_matrices.dtype if gt_matrices.dtype in (torch.float32, torch.float64) else torch.float32
 
-    # Create coordinate grid of rectified canvas: [H, W, 3]
-    ys = torch.arange(height, device=device, dtype=dtype)
-    xs = torch.arange(width, device=device, dtype=dtype)
-    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-    ones = torch.ones_like(grid_x)
-    p_rect = torch.stack((grid_x, grid_y, ones), dim=-1).reshape(-1, 3)  # [HW, 3]
+    with autocast(False, device=device.type):
+        gt_m = gt_matrices.to(dtype=geom_dtype)
+        pred_m = pred_matrices.to(device=device, dtype=geom_dtype)
 
-    # p_adv = pred_M @ p_rect: [B, HW, 3]
-    p_adv = torch.einsum("bij,pj->bpi", pred_matrices, p_rect)
-    adv_x = p_adv[..., 0]
-    adv_y = p_adv[..., 1]
-    adv_valid = (adv_x >= 0.0) & (adv_x <= float(width - 1.0)) & (adv_y >= 0.0) & (adv_y <= float(height - 1.0))
+        # Create coordinate grid of rectified canvas: [H, W, 3]
+        ys = torch.arange(height, device=device, dtype=geom_dtype)
+        xs = torch.arange(width, device=device, dtype=geom_dtype)
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        ones = torch.ones_like(grid_x)
+        p_rect = torch.stack((grid_x, grid_y, ones), dim=-1).reshape(-1, 3)  # [HW, 3]
 
-    # p_clean = gt_M_inv @ p_adv: [B, HW, 3]
-    gt_inv = torch.linalg.inv(gt_matrices)
-    p_clean = torch.einsum("bij,bpj->bpi", gt_inv, p_adv)
-    clean_x = p_clean[..., 0]
-    clean_y = p_clean[..., 1]
-    clean_valid = (
-        (clean_x >= 0.0) & (clean_x <= float(width - 1.0)) & (clean_y >= 0.0) & (clean_y <= float(height - 1.0))
-    )
+        # p_adv = pred_M @ p_rect: [B, HW, 3]
+        p_adv = torch.einsum("bij,pj->bpi", pred_m, p_rect)
+        adv_x = p_adv[..., 0]
+        adv_y = p_adv[..., 1]
+        adv_valid = (adv_x >= 0.0) & (adv_x <= float(width - 1.0)) & (adv_y >= 0.0) & (adv_y <= float(height - 1.0))
 
-    mask = (adv_valid & clean_valid).float().reshape(batch_size, 1, height, width)
-    return mask
+        # p_clean = gt_M_inv @ p_adv: [B, HW, 3]
+        gt_inv = torch.linalg.inv(gt_m)
+        p_clean = torch.einsum("bij,bpj->bpi", gt_inv, p_adv)
+        clean_x = p_clean[..., 0]
+        clean_y = p_clean[..., 1]
+        clean_valid = (
+            (clean_x >= 0.0) & (clean_x <= float(width - 1.0)) & (clean_y >= 0.0) & (clean_y <= float(height - 1.0))
+        )
+
+        mask = (adv_valid & clean_valid).float().reshape(batch_size, 1, height, width)
+        return mask
 
 
 def compute_masked_recon_loss(

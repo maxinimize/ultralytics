@@ -327,6 +327,14 @@ class JointFGDSTNTrainer(DetectionTrainer):
             "name": "exp",
             "val": True,
             "plots": False,
+            # Disable data augmentation for joint training
+            "mosaic": 0.0,
+            "close_mosaic": 0,
+            "scale": 0.0,
+            "erasing": 0.0,
+            "hsv_h": 0.0,
+            "hsv_s": 0.0,
+            "hsv_v": 0.0,
         }
         super().__init__(cfg, {**baseline, **overrides}, _callbacks)
 
@@ -560,6 +568,9 @@ class JointFGDSTNTrainer(DetectionTrainer):
             self.attack_model, _ = load_checkpoint(attack_weights, device=self.device)
             self.joint_cfg["attack_weights"] = str(Path(self.attack_model.pt_path).resolve())
             self.attack_model.eval()
+            if isinstance(self.attack_model.args, dict):
+                self.attack_model.args = IterableSimpleNamespace(**self.attack_model.args)
+                self.attack_model.criterion = None
 
         for p in self.attack_model.parameters():
             p.requires_grad_(True)
