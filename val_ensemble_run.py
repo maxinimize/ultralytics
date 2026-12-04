@@ -12,10 +12,18 @@ import torch
 
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.data.utils import check_det_dataset
-from ultralytics.defenses.detection_fusion import WBF_CONF_TYPES
+from ultralytics.defenses.detection_fusion import (
+    VALID_CONFIDENCE_STRATEGIES,
+    WBF_CONF_TYPES,
+    resolve_confidence_strategies,
+    resolve_wbf_conf_types,
+    validate_confidence_threshold,
+    validate_confidence_topk,
+)
 from ultralytics.defenses.gating_network import compute_file_fingerprint, load_gating_checkpoint
 from ultralytics.models.yolo.detect.val_ensemble import (
     EnsembleDefenseValidator,
+    expand_fusion_configurations,
     resolve_attacks,
     resolve_eval_modes,
     resolve_fusion_modes,
@@ -113,9 +121,33 @@ def parse_args(args=None):
     )
     parser.add_argument(
         "--wbf_conf_type",
-        choices=list(WBF_CONF_TYPES),
-        default="avg",
-        help="WBF confidence aggregation method (default: avg).",
+        nargs="+",
+        default=["avg"],
+        help=(
+            "Official WBF confidence aggregation method(s): 'all', or one or more of "
+            f"{list(WBF_CONF_TYPES)} (default: avg)."
+        ),
+    )
+    parser.add_argument(
+        "--confidence_strategy",
+        nargs="+",
+        default=["mean"],
+        help=(
+            "V3 confidence weighting strategy/strategies: 'all', or one or more of "
+            f"{list(VALID_CONFIDENCE_STRATEGIES)} (default: mean)."
+        ),
+    )
+    parser.add_argument(
+        "--confidence_topk",
+        type=int,
+        default=10,
+        help="Positive Top-K detection count for V3 'topk' and 'topk_sum' strategies (default: 10).",
+    )
+    parser.add_argument(
+        "--confidence_threshold",
+        type=float,
+        default=0.25,
+        help="Confidence threshold in [0, 1] for V3 'threshold' and 'topk_sum' strategies (default: 0.25).",
     )
     parser.add_argument(
         "--temperature",
@@ -195,9 +227,25 @@ def main(cli_args=None):
     eval_modes = resolve_eval_modes(args.modes)
     fusion_modes = resolve_fusion_modes(args.fusion)
     sel_attacks = resolve_attacks(args.attacks)
+    wbf_conf_types = resolve_wbf_conf_types(args.wbf_conf_type)
+    confidence_strategies = resolve_confidence_strategies(args.confidence_strategy)
+    confidence_topk = validate_confidence_topk(args.confidence_topk)
+    confidence_threshold = validate_confidence_threshold(args.confidence_threshold)
 
     if not eval_modes and not fusion_modes:
         raise ValueError("Nothing to evaluate: both --modes and --fusion resolved to empty.")
+
+    v3_temp = 0.2 if args.temperature is None else float(args.temperature)
+    # Validate and expand fusion configurations up front before loading checkpoints or running attacks
+    fusion_configs = expand_fusion_configurations(
+        fusion_modes=fusion_modes,
+        wbf_conf_types=wbf_conf_types,
+        confidence_strategies=confidence_strategies,
+        confidence_topk=confidence_topk,
+        confidence_threshold=confidence_threshold,
+        temperature=v3_temp,
+        gating_temperature=v3_temp,
+    )
 
     require_fgd = bool(fusion_modes) or any(m in {"fgd", "fgd_stn", "stn_fgd"} for m in eval_modes)
     require_stn = bool(fusion_modes) or any(m in {"stn", "fgd_stn", "stn_fgd"} for m in eval_modes)
@@ -236,11 +284,20 @@ def main(cli_args=None):
         )
         LOGGER.info(f"Loaded and verified V4 GatingNetwork from {args.gating_weights}")
 
-    v3_temp = 0.2 if args.temperature is None else float(args.temperature)
     if "gating_wbf" in fusion_modes:
         v4_temp = float(gating_meta.get("temperature", 0.2)) if args.temperature is None else float(args.temperature)
     else:
         v4_temp = v3_temp
+
+    fusion_configs = expand_fusion_configurations(
+        fusion_modes=fusion_modes,
+        wbf_conf_types=wbf_conf_types,
+        confidence_strategies=confidence_strategies,
+        confidence_topk=confidence_topk,
+        confidence_threshold=confidence_threshold,
+        temperature=v3_temp,
+        gating_temperature=v4_temp,
+    )
 
     # 3. Build dataset and dataloader
     data_dict = check_det_dataset(args.data)
@@ -315,7 +372,12 @@ def main(cli_args=None):
     validator.fusion_nms_iou = float(args.fusion_nms_iou)
     validator.fusion_wbf_iou = float(args.fusion_wbf_iou)
     validator.wbf_skip_box_thr = float(args.wbf_skip_box_thr)
-    validator.wbf_conf_type = str(args.wbf_conf_type)
+    validator.wbf_conf_type = wbf_conf_types[0]
+    validator.wbf_conf_types = wbf_conf_types
+    validator.confidence_strategy = confidence_strategies[0]
+    validator.confidence_strategies = confidence_strategies
+    validator.confidence_topk = confidence_topk
+    validator.confidence_threshold = confidence_threshold
     validator.temperature = v3_temp
     validator.gating_temperature = v4_temp
     validator.save_branch_preds = bool(args.save_branch_preds)
@@ -349,9 +411,16 @@ def main(cli_args=None):
         "fusion_nms_iou": validator.fusion_nms_iou,
         "fusion_wbf_iou": validator.fusion_wbf_iou,
         "wbf_skip_box_thr": validator.wbf_skip_box_thr,
-        "wbf_conf_type": validator.wbf_conf_type,
+        "wbf_conf_type": wbf_conf_types[0] if len(wbf_conf_types) == 1 else wbf_conf_types,
+        "wbf_conf_types": wbf_conf_types,
+        "confidence_strategies": confidence_strategies,
+        "confidence_topk": confidence_topk,
+        "confidence_threshold": confidence_threshold,
         "v3_temperature": v3_temp,
         "v4_temperature": v4_temp,
+        "expanded_fusion_configurations": [c.to_dict() for c in fusion_configs],
+        "total_fusion_configurations": len(fusion_configs),
+        "total_configurations": len(eval_modes) + len(fusion_configs),
         "checkpoint_fingerprints": fingerprints,
         "attack_evaluation_protocol": {
             "surrogate_same_as_guidance": same_surrogate,
@@ -377,6 +446,10 @@ def main(cli_args=None):
         attacks=args.attacks,
         seed=effective_seed,
         fusion=args.fusion,
+        wbf_conf_types=wbf_conf_types,
+        confidence_strategies=confidence_strategies,
+        confidence_topk=confidence_topk,
+        confidence_threshold=confidence_threshold,
     )
 
 

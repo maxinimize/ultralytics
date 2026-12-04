@@ -4,19 +4,27 @@
 from __future__ import annotations
 
 import builtins
+import csv
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
 
+import ultralytics.models.yolo.detect.val_ensemble as val_ensemble_mod
 from ultralytics.defenses.detection_fusion import (
     BRANCH_ORDER,
+    VALID_CONFIDENCE_STRATEGIES,
+    WBF_CONF_TYPES,
     compute_confidence_weights,
+    compute_weights_from_quality,
     fuse_confidence_wbf,
     fuse_nms,
     fuse_wbf,
+    resolve_confidence_strategies,
+    resolve_wbf_conf_types,
 )
 from ultralytics.defenses.fgd_stn_pipeline import FGDSTNPipeline
 from ultralytics.defenses.gating_network import (
@@ -43,9 +51,13 @@ from ultralytics.models.yolo.detect.train_gating import (
     split_source_images_by_identity,
     verify_split_disjointness,
 )
-from ultralytics.models.yolo.detect.val_ensemble import EnsembleDefenseValidator
+from ultralytics.models.yolo.detect.val_ensemble import (
+    EnsembleDefenseValidator,
+    expand_fusion_configurations,
+)
 from ultralytics.models.yolo.detect.val_fgd_stn import UnifiedFGDSTNValidator
 from val_ensemble_run import main as val_ensemble_main
+from val_ensemble_run import parse_args as val_ensemble_parse_args
 
 
 def _make_box(x1: float, y1: float, x2: float, y2: float, conf: float, cls_id: float) -> list[float]:
@@ -566,3 +578,449 @@ def test_fail_fast_missing_checkpoints(tmp_path):
                 "nms",
             ]
         )
+
+
+# ---------------------------------------------------------------------------
+# G. CLI Configuration, WBF Compatibility, Confidence Strategies, Expansion & Multi-Config Reuse
+# ---------------------------------------------------------------------------
+
+
+def test_cli_wbf_conf_type_and_confidence_strategy_resolution():
+    """Verify CLI parsing, single/multi/'all' expansion, deduplication, defaults, and invalid argument rejection."""
+    # Defaults preserve backward compatibility
+    default_args = val_ensemble_parse_args([])
+    assert default_args.wbf_conf_type == ["avg"]
+    assert default_args.confidence_strategy == ["mean"]
+    assert default_args.confidence_topk == 10
+    assert default_args.confidence_threshold == pytest.approx(0.25)
+
+    # Single, multi, 'all', and order-preserving deduplication
+    assert resolve_wbf_conf_types("avg") == ["avg"]
+    assert resolve_wbf_conf_types(["avg", "max"]) == ["avg", "max"]
+    assert resolve_wbf_conf_types(["max", "avg", "max"]) == ["max", "avg"]
+    assert resolve_wbf_conf_types("all") == list(WBF_CONF_TYPES)
+    assert resolve_wbf_conf_types(["absent_model_aware_avg", "all"]) == [
+        "absent_model_aware_avg",
+        "avg",
+        "max",
+        "box_and_model_avg",
+    ]
+
+    assert resolve_confidence_strategies("mean") == ["mean"]
+    assert resolve_confidence_strategies(["topk", "threshold"]) == ["topk", "threshold"]
+    assert resolve_confidence_strategies(["topk_sum", "mean", "topk_sum"]) == ["topk_sum", "mean"]
+    assert resolve_confidence_strategies("all") == list(VALID_CONFIDENCE_STRATEGIES)
+
+    # Multi-value CLI parsing
+    parsed_multi = val_ensemble_parse_args(
+        [
+            "--wbf_conf_type",
+            "avg",
+            "max",
+            "--confidence_strategy",
+            "topk",
+            "topk_sum",
+            "--confidence_topk",
+            "5",
+            "--confidence_threshold",
+            "0.4",
+        ]
+    )
+    assert parsed_multi.wbf_conf_type == ["avg", "max"]
+    assert parsed_multi.confidence_strategy == ["topk", "topk_sum"]
+    assert parsed_multi.confidence_topk == 5
+    assert parsed_multi.confidence_threshold == pytest.approx(0.4)
+
+    # Invalid values fail fast with ValueError (never silently fall back to 'avg' or 'mean')
+    with pytest.raises(ValueError, match="conf_type"):
+        val_ensemble_main(["--wbf_conf_type", "unknown_mode"])
+    with pytest.raises(ValueError, match="conf_type"):
+        val_ensemble_main(["--wbf_conf_type", "all", "bogus"])
+    with pytest.raises(ValueError, match="confidence strategy"):
+        val_ensemble_main(["--confidence_strategy", "unknown_strat"])
+    with pytest.raises(ValueError, match="confidence_topk"):
+        val_ensemble_main(["--confidence_topk", "0"])
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        val_ensemble_main(["--confidence_threshold", "1.5"])
+
+    # Shell script syntax checks
+    repo_root = Path(__file__).resolve().parents[1]
+    for script_name in ("val_ensemble_local.sh", "val_ensemble_job.sh"):
+        res = subprocess.run(["bash", "-n", str(repo_root / script_name)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"Syntax check failed for {script_name}: {res.stderr}"
+
+
+def test_v3_confidence_strategies_exact_values_and_edge_cases():
+    """Verify exact numerical behavior of mean, topk, threshold, topk_sum, and softmax numerical stability."""
+    scores = torch.tensor([0.90, 0.80, 0.50, 0.10, 0.05], dtype=torch.float32)
+    boxes = torch.tensor(
+        [_make_box(10 + i * 20, 10, 25 + i * 20, 30, float(s), 2.0) for i, s in enumerate(scores)],
+        dtype=torch.float32,
+    )
+    empty = torch.zeros((0, 6), dtype=torch.float32)
+
+    expected = {
+        "mean": 0.47,
+        "topk": 0.575,
+        "threshold": (0.90 + 0.80 + 0.50) / 3.0,
+        "topk_sum": (0.90 + 0.80 + 0.50) / 4.0,
+    }
+    for strat, exp_q in expected.items():
+        w, q = compute_confidence_weights(
+            [boxes, empty, empty],
+            temperature=0.2,
+            strategy=strat,
+            topk=4,
+            confidence_threshold=0.25,
+            return_quality=True,
+        )
+        assert q[0].item() == pytest.approx(exp_q, abs=1e-6)
+        assert q[1].item() == pytest.approx(0.0, abs=1e-6)
+        assert q[2].item() == pytest.approx(0.0, abs=1e-6)
+        assert torch.isfinite(w).all() and (w > 0).all()
+        assert w.sum().item() == pytest.approx(1.0, abs=1e-5)
+
+    # All boxes below threshold -> quality 0 -> uniform weights
+    low_boxes = torch.tensor([_make_box(0, 0, 20, 20, 0.10, 2), _make_box(30, 30, 50, 50, 0.05, 2)])
+    for strat in ("threshold", "topk_sum"):
+        w_low, q_low = compute_confidence_weights(
+            [low_boxes, low_boxes.clone(), empty],
+            strategy=strat,
+            topk=4,
+            confidence_threshold=0.25,
+            return_quality=True,
+        )
+        assert torch.equal(q_low, torch.zeros(3))
+        assert torch.allclose(w_low, torch.full((3,), 1.0 / 3.0), atol=1e-6)
+
+    # Fewer, equal, and more boxes than topk
+    two_boxes = boxes[:2]
+    four_boxes = boxes[:4]
+    _, q_lt = compute_confidence_weights([two_boxes, empty, empty], strategy="topk", topk=4, return_quality=True)
+    _, q_eq = compute_confidence_weights([four_boxes, empty, empty], strategy="topk", topk=4, return_quality=True)
+    assert q_lt[0].item() == pytest.approx((0.90 + 0.80) / 2.0, abs=1e-6)
+    assert q_eq[0].item() == pytest.approx((0.90 + 0.80 + 0.50 + 0.10) / 4.0, abs=1e-6)
+
+    # Equal qualities across all branches -> uniform weights
+    w_same = compute_confidence_weights([boxes, boxes.clone(), boxes.clone()], strategy="topk_sum", topk=4)
+    assert torch.allclose(w_same, torch.full((3,), 1.0 / 3.0), atol=1e-6)
+
+    # Boundary thresholds 0.0 and 1.0
+    _, q_thr0 = compute_confidence_weights(
+        [boxes, empty, empty], strategy="threshold", confidence_threshold=0.0, return_quality=True
+    )
+    assert q_thr0[0].item() == pytest.approx(0.47, abs=1e-6)
+    one_box = torch.tensor([_make_box(0, 0, 10, 10, 1.0, 2)], dtype=torch.float32)
+    _, q_thr1 = compute_confidence_weights(
+        [one_box, boxes, empty], strategy="threshold", confidence_threshold=1.0, return_quality=True
+    )
+    assert q_thr1[0].item() == pytest.approx(1.0, abs=1e-6)
+    assert q_thr1[1].item() == pytest.approx(0.0, abs=1e-6)
+
+    # Invalid topk, threshold, and temperature rejected even on empty predictions
+    for bad_k in (0, -1, 1.5, True):
+        with pytest.raises(ValueError):
+            compute_confidence_weights([empty, empty, empty], strategy="topk", topk=bad_k)
+    for bad_thr in (-0.01, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises((ValueError, TypeError)):
+            compute_confidence_weights([empty, empty, empty], strategy="threshold", confidence_threshold=bad_thr)
+    for bad_t in (0.0, -0.2, float("nan"), float("inf"), True):
+        with pytest.raises((ValueError, TypeError)):
+            compute_confidence_weights([empty, empty, empty], temperature=bad_t)
+
+    # Extreme temperatures remain finite, strictly positive, and normalized
+    qual_vec = torch.tensor([0.85, 0.50, 0.20], dtype=torch.float32)
+    for ext_t in (1e-12, 1e-45, 1e6):
+        w_ext = compute_weights_from_quality(qual_vec, temperature=ext_t)
+        assert torch.isfinite(w_ext).all()
+        assert (w_ext > 0.0).all()
+        assert w_ext.sum().item() == pytest.approx(1.0, abs=1e-5)
+
+    # Strategy threshold does not strip boxes below confidence_threshold from WBF input
+    orig_boxes = boxes.clone()
+    fused_thr = fuse_confidence_wbf(
+        [boxes, empty, empty],
+        height=640,
+        width=640,
+        skip_box_thr=0.001,
+        strategy="threshold",
+        confidence_threshold=0.5,
+    )
+    assert torch.equal(boxes, orig_boxes)
+    assert fused_thr.shape[0] == 5  # 0.10 and 0.05 boxes still participate in WBF & evaluation!
+
+
+def test_wbf_conf_types_compatibility_with_official_reference():
+    """Verify all 4 official WBF conf_types against ensemble_boxes.weighted_boxes_fusion."""
+    from ensemble_boxes import weighted_boxes_fusion
+
+    single = torch.tensor([_make_box(100, 100, 200, 200, 0.90, 2)], dtype=torch.float32)
+    empty = torch.zeros((0, 6), dtype=torch.float32)
+
+    expected_single_scores = {
+        "avg": 0.3,
+        "max": 0.9,
+        "box_and_model_avg": 0.3,
+        "absent_model_aware_avg": 0.3,
+    }
+    for ct, exp_score in expected_single_scores.items():
+        fused = fuse_wbf([single, empty, empty], height=640, width=640, weights=(1.0, 1.0, 1.0), conf_type=ct)
+        assert fused.shape == (1, 6)
+        assert fused[0, 4].item() == pytest.approx(exp_score, abs=1e-5)
+
+    # Multi-box overlapping within same branch + non-uniform weights matched against official WBF
+    b0 = torch.tensor(
+        [_make_box(100, 100, 200, 200, 0.90, 2), _make_box(102, 102, 202, 202, 0.60, 2)],
+        dtype=torch.float32,
+    )
+    b1 = torch.tensor([_make_box(104, 104, 204, 204, 0.80, 2)], dtype=torch.float32)
+    b2 = torch.zeros((0, 6), dtype=torch.float32)
+    weights = (0.6, 0.3, 0.1)
+
+    for ct in WBF_CONF_TYPES:
+        fused = fuse_wbf(
+            [b0, b1, b2],
+            height=640,
+            width=640,
+            weights=weights,
+            iou_thr=0.55,
+            skip_box_thr=0.001,
+            conf_type=ct,
+        )
+        ref_boxes, ref_scores, ref_labels = weighted_boxes_fusion(
+            [(b0[:, :4] / 640.0).tolist(), (b1[:, :4] / 640.0).tolist(), []],
+            [b0[:, 4].tolist(), b1[:, 4].tolist(), []],
+            [[2, 2], [2], []],
+            weights=list(weights),
+            iou_thr=0.55,
+            skip_box_thr=0.001,
+            conf_type=ct,
+        )
+        assert fused.shape[0] == len(ref_boxes)
+        assert torch.allclose(fused[:, :4], torch.tensor(ref_boxes, dtype=torch.float32) * 640.0, atol=1e-3)
+        assert torch.allclose(fused[:, 4], torch.tensor(ref_scores, dtype=torch.float32), atol=1e-5)
+        assert torch.allclose(fused[:, 5], torch.tensor(ref_labels, dtype=torch.float32), atol=1e-5)
+
+
+def test_configuration_expansion_counts_keys_and_isolation():
+    """Verify configuration expansion yields 9, 11, and 21 unique V1-V3 configs with clean metadata."""
+    # 9 configs: 1 + 4 + 4
+    cfgs_9 = expand_fusion_configurations(
+        fusion_modes=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="mean",
+    )
+    assert [c.key for c in cfgs_9] == [
+        "nms",
+        "wbf_avg",
+        "wbf_max",
+        "wbf_box_and_model_avg",
+        "wbf_absent_model_aware_avg",
+        "confidence_wbf_mean_avg",
+        "confidence_wbf_mean_max",
+        "confidence_wbf_mean_box_and_model_avg",
+        "confidence_wbf_mean_absent_model_aware_avg",
+    ]
+
+    # 11 configs: 1 + 2 + 8
+    cfgs_11 = expand_fusion_configurations(
+        fusion_modes=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types=["avg", "max"],
+        confidence_strategies="all",
+    )
+    assert len(cfgs_11) == 11
+    assert len({c.key for c in cfgs_11}) == 11
+    assert len({c.mode_id for c in cfgs_11}) == 11
+
+    # 21 configs: 1 + 4 + 16
+    cfgs_21 = expand_fusion_configurations(
+        fusion_modes=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+    )
+    assert len(cfgs_21) == 21
+    assert len({c.key for c in cfgs_21}) == 21
+    assert len({c.mode_id for c in cfgs_21}) == 21
+    assert len({c.fusion_config for c in cfgs_21}) == 21
+
+    # Irrelevant options do not expand V1 NMS or duplicate V2 WBF over confidence_strategy
+    assert len(expand_fusion_configurations("nms", wbf_conf_types="all", confidence_strategies="all")) == 1
+    assert len(expand_fusion_configurations("wbf", wbf_conf_types=["avg", "max"], confidence_strategies="all")) == 2
+
+
+def test_multi_config_reuse_and_regression_alignment(tmp_path, monkeypatch):
+    """Verify 21-config shared inference/unwarp/weight reuse, exports, and exact alignment with single-config runs."""
+    det = _CountingTinyDetector().eval()
+    denoiser = ResidualDenoiser().eval()
+    stn = SpatialTransformer(max_degrees=30.0, max_translate=0.1).eval()
+    pipeline = FGDSTNPipeline(denoiser=denoiser, stn=stn, freeze_modules=True)
+    dl = _make_tiny_dataloader()
+
+    # Track real call counts without altering behavior
+    unwarp_calls = 0
+    orig_unwarp = pipeline.unwarp_predictions
+
+    def _counting_unwarp(*args, **kwargs):
+        nonlocal unwarp_calls
+        unwarp_calls += 1
+        return orig_unwarp(*args, **kwargs)
+
+    weight_calls = 0
+    orig_compute_weights = val_ensemble_mod.compute_confidence_weights
+
+    def _counting_compute_weights(*args, **kwargs):
+        nonlocal weight_calls
+        weight_calls += 1
+        return orig_compute_weights(*args, **kwargs)
+
+    atk_calls = 0
+    orig_prepare = EnsembleDefenseValidator._prepare_attacked_batch
+
+    def _counting_prepare(self_v, *args, **kwargs):
+        nonlocal atk_calls
+        atk_calls += 1
+        return orig_prepare(self_v, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "unwarp_predictions", _counting_unwarp)
+    monkeypatch.setattr(val_ensemble_mod, "compute_confidence_weights", _counting_compute_weights)
+    monkeypatch.setattr(EnsembleDefenseValidator, "_prepare_attacked_batch", _counting_prepare)
+
+    # 1. 21 V1-V3 configurations + fusion_only: 3 YOLO forwards, 1 unwarp, 1 attack prep, 2*4=8 weight calls
+    ens_21 = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "v13_21", args={"imgsz": 64, "classes": [2]})
+    ens_21.device = torch.device("cpu")
+    ens_21.guidance_model = det
+    ens_21.pipeline = pipeline
+    res_21 = ens_21.evaluate_all(
+        modes="fusion_only",
+        fusion=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+        confidence_topk=4,
+        confidence_threshold=0.25,
+        attacks=["clean"],
+        seed=42,
+    )
+    assert det.forward_calls == 3
+    assert unwarp_calls == 1
+    assert atk_calls == 1
+    assert weight_calls == 2 * 4  # 2 images x 4 strategies (reused across all 4 WBF conf types!)
+    assert len(res_21["modes"]) == 21
+    assert len(res_21["mode_table"]) == 21
+
+    # Verify exported files
+    with open(tmp_path / "v13_21" / "results.csv", newline="", encoding="utf-8") as f:
+        csv_rows = list(csv.DictReader(f))
+    assert len(csv_rows) == 21
+    assert len({r["mode"] for r in csv_rows}) == 21
+    assert len({r["mode_id"] for r in csv_rows}) == 21
+    assert all("pgd_mAP50" not in r for r in csv_rows)  # No fake 0s for unrun attacks
+
+    with open(tmp_path / "v13_21" / "fusion_weights.csv", newline="", encoding="utf-8") as f:
+        fw_rows = list(csv.DictReader(f))
+    # 2 images * (4 wbf + 16 confidence_wbf) = 40 rows
+    assert len(fw_rows) == 40
+    # Same strategy & image across different WBF conf types share identical quality & weights
+    by_img_strat: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for r in fw_rows:
+        if r["fusion_mode"] == "confidence_wbf":
+            by_img_strat.setdefault((r["image_id"], r["confidence_strategy"]), []).append(r)
+    assert len(by_img_strat) == 8
+    for group in by_img_strat.values():
+        assert len(group) == 4
+        ref = group[0]
+        for item in group[1:]:
+            assert item["quality_none"] == ref["quality_none"]
+            assert float(item["weight_none"]) == pytest.approx(float(ref["weight_none"]), abs=1e-7)
+
+    fw_summary = json.loads((tmp_path / "v13_21" / "fusion_weights_summary.json").read_text(encoding="utf-8"))
+    assert set(fw_summary["by_confidence_strategy"].keys()) == set(VALID_CONFIDENCE_STRATEGIES)
+    for s_entry in fw_summary["by_confidence_strategy"].values():
+        assert s_entry["num_images"] == 2  # Deduplicated across 4 WBF conf types!
+    assert set(fw_summary["by_wbf_conf_type"].keys()) == set(WBF_CONF_TYPES)
+
+    rt_metrics = json.loads((tmp_path / "v13_21" / "runtime_metrics.json").read_text(encoding="utf-8"))
+    assert len(rt_metrics["fusion_time_sec"]) == 21
+    assert set(rt_metrics["confidence_weight_time_sec"].keys()) == set(VALID_CONFIDENCE_STRATEGIES)
+    assert len(rt_metrics["standalone_estimated_defense_runtime_sec"]) == 21
+
+    cfg_json = json.loads((tmp_path / "v13_21" / "config.json").read_text(encoding="utf-8"))
+    assert cfg_json["total_fusion_configurations"] == 21
+    assert len(cfg_json["expanded_fusion_configurations"]) == 21
+
+    # 2. MODES=all + 21 V1-V3 configs -> 26 reported rows, strictly 5 YOLO forwards
+    det.forward_calls = 0
+    unwarp_calls = 0
+    atk_calls = 0
+    weight_calls = 0
+    ens_26 = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "all_26", args={"imgsz": 64, "classes": [2]})
+    ens_26.device = torch.device("cpu")
+    ens_26.guidance_model = det
+    ens_26.pipeline = pipeline
+    res_26 = ens_26.evaluate_all(
+        modes="all",
+        fusion=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+        confidence_topk=4,
+        confidence_threshold=0.25,
+        attacks=["clean"],
+        seed=42,
+    )
+    assert det.forward_calls == 5
+    assert atk_calls == 1
+    assert len(res_26["modes"]) == 26
+    assert weight_calls == 8
+
+    # 3. Single-config backward compatibility & exact alignment with multi-config results
+    det.forward_calls = 0
+    ens_single_v3 = EnsembleDefenseValidator(
+        dataloader=dl, save_dir=tmp_path / "single_v3", args={"imgsz": 64, "classes": [2]}
+    )
+    ens_single_v3.device = torch.device("cpu")
+    ens_single_v3.guidance_model = det
+    ens_single_v3.pipeline = pipeline
+    res_single_v3 = ens_single_v3.evaluate_all(
+        modes="fusion_only",
+        fusion="confidence_wbf",
+        wbf_conf_types="max",
+        confidence_strategies="topk_sum",
+        confidence_topk=4,
+        confidence_threshold=0.25,
+        attacks=["clean"],
+        seed=42,
+    )
+    assert res_single_v3["modes"] == ["confidence_wbf"]
+    assert res_single_v3["mode_table"][0]["mode_id"] == "E8"
+    assert res_single_v3["raw_results"]["clean"]["confidence_wbf"]["mAP50"] == pytest.approx(
+        res_21["raw_results"]["clean"]["confidence_wbf_topk_sum_max"]["mAP50"], abs=1e-6
+    )
+    assert res_single_v3["raw_results"]["clean"]["confidence_wbf"]["mAP50-95"] == pytest.approx(
+        res_21["raw_results"]["clean"]["confidence_wbf_topk_sum_max"]["mAP50-95"], abs=1e-6
+    )
+
+    # 4. V4 gating with multiple WBF conf types runs gating network strictly ONCE per batch
+    gating_model = GatingNetwork(input_dim=GATING_INPUT_DIM).eval()
+    gating_calls = 0
+    orig_gating_fwd = gating_model.forward
+
+    def _counting_gating(*args, **kwargs):
+        nonlocal gating_calls
+        gating_calls += 1
+        return orig_gating_fwd(*args, **kwargs)
+
+    monkeypatch.setattr(gating_model, "forward", _counting_gating)
+    ens_v4 = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "v4_multi", args={"imgsz": 64, "classes": [2]})
+    ens_v4.device = torch.device("cpu")
+    ens_v4.guidance_model = det
+    ens_v4.pipeline = pipeline
+    ens_v4.gating_network = gating_model
+    ens_v4.gating_meta = {"feature_mean": torch.zeros(GATING_INPUT_DIM), "feature_std": torch.ones(GATING_INPUT_DIM)}
+    res_v4 = ens_v4.evaluate_all(
+        modes="fusion_only",
+        fusion="gating_wbf",
+        wbf_conf_types=["avg", "max"],
+        attacks=["clean"],
+        seed=42,
+    )
+    assert gating_calls == 1
+    assert res_v4["modes"] == ["gating_wbf_avg", "gating_wbf_max"]

@@ -7,6 +7,7 @@ import csv
 import json
 import math
 import time
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -19,12 +20,15 @@ from ultralytics.defenses.detection_fusion import (
     FUSION_DESCRIPTIONS,
     VALID_FUSION_MODES,
     canonicalize_fusion_mode,
+    compute_confidence_weights,
     compute_weights_from_quality,
-    fuse_confidence_wbf,
-    fuse_gating_wbf,
     fuse_nms,
     fuse_wbf,
+    resolve_confidence_strategies,
+    resolve_wbf_conf_types,
     sanitize_predictions,
+    validate_confidence_threshold,
+    validate_confidence_topk,
 )
 from ultralytics.defenses.fgd_stn_pipeline import (
     MODE_DESCRIPTIONS,
@@ -67,6 +71,148 @@ ALL_MODE_DESCRIPTIONS: dict[str, str] = {
 
 COMPLETE_ROBUST_ATTACKS: tuple[str, ...] = ("pgd", "bim", "mim", "worstk")
 FUSION_ONLY_TOKENS = {"fusion_only", "none_only_fusion", "only_fusion", "off"}
+
+
+@dataclass(frozen=True)
+class FusionConfig:
+    """Descriptor for an individual fusion evaluation configuration."""
+
+    key: str
+    mode_id: str
+    fusion_mode: str
+    fusion_config: str
+    wbf_conf_type: str | None = None
+    confidence_strategy: str | None = None
+    confidence_topk: int | None = None
+    confidence_threshold: float | None = None
+    temperature: float | None = None
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize descriptor to a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def expand_fusion_configurations(
+    fusion_modes: Sequence[str] | str | None,
+    wbf_conf_types: Sequence[str] | str | None = "avg",
+    confidence_strategies: Sequence[str] | str | None = "mean",
+    confidence_topk: int = 10,
+    confidence_threshold: float = 0.25,
+    temperature: float = 0.2,
+    gating_temperature: float = 0.2,
+) -> list[FusionConfig]:
+    """Expand selected V1-V4 fusion modes across WBF conf types and V3 confidence strategies."""
+    resolved_fusion = resolve_fusion_modes(fusion_modes)
+    resolved_conf_types = resolve_wbf_conf_types(wbf_conf_types)
+    resolved_strategies = resolve_confidence_strategies(confidence_strategies)
+    topk_i = validate_confidence_topk(confidence_topk)
+    thr_f = validate_confidence_threshold(confidence_threshold)
+
+    v3_temp = float(temperature)
+    if isinstance(temperature, bool) or not math.isfinite(v3_temp) or v3_temp <= 0.0:
+        raise ValueError(f"temperature must be finite and strictly positive, got {temperature}")
+    v4_temp = float(gating_temperature)
+    if isinstance(gating_temperature, bool) or not math.isfinite(v4_temp) or v4_temp <= 0.0:
+        raise ValueError(f"gating_temperature must be finite and strictly positive, got {gating_temperature}")
+
+    if not resolved_fusion:
+        return []
+
+    configs: list[FusionConfig] = []
+    for f_mode in resolved_fusion:
+        if f_mode == "nms":
+            configs.append(
+                FusionConfig(
+                    key="nms",
+                    mode_id="E6",
+                    fusion_mode="nms",
+                    fusion_config="nms",
+                    description=FUSION_DESCRIPTIONS["nms"],
+                )
+            )
+        elif f_mode == "wbf":
+            n_v2 = len(resolved_conf_types)
+            for idx, ct in enumerate(resolved_conf_types, start=1):
+                canonical = f"wbf_{ct}"
+                key = "wbf" if n_v2 == 1 else canonical
+                mode_id = "E7" if n_v2 == 1 else f"E7.{idx}"
+                desc = (
+                    FUSION_DESCRIPTIONS["wbf"]
+                    if (n_v2 == 1 and ct == "avg")
+                    else f"{FUSION_DESCRIPTIONS['wbf']} ({ct})"
+                )
+                configs.append(
+                    FusionConfig(
+                        key=key,
+                        mode_id=mode_id,
+                        fusion_mode="wbf",
+                        fusion_config=canonical,
+                        wbf_conf_type=ct,
+                        description=desc,
+                    )
+                )
+        elif f_mode == "confidence_wbf":
+            n_v3 = len(resolved_strategies) * len(resolved_conf_types)
+            idx = 0
+            for strat in resolved_strategies:
+                eff_topk = topk_i if strat in {"topk", "topk_sum"} else None
+                eff_thr = thr_f if strat in {"threshold", "topk_sum"} else None
+                for ct in resolved_conf_types:
+                    idx += 1
+                    canonical = f"confidence_wbf_{strat}_{ct}"
+                    key = "confidence_wbf" if n_v3 == 1 else canonical
+                    mode_id = "E8" if n_v3 == 1 else f"E8.{idx}"
+                    desc = (
+                        FUSION_DESCRIPTIONS["confidence_wbf"]
+                        if (n_v3 == 1 and strat == "mean" and ct == "avg")
+                        else f"{FUSION_DESCRIPTIONS['confidence_wbf']} ({strat}, {ct})"
+                    )
+                    configs.append(
+                        FusionConfig(
+                            key=key,
+                            mode_id=mode_id,
+                            fusion_mode="confidence_wbf",
+                            fusion_config=canonical,
+                            wbf_conf_type=ct,
+                            confidence_strategy=strat,
+                            confidence_topk=eff_topk,
+                            confidence_threshold=eff_thr,
+                            temperature=v3_temp,
+                            description=desc,
+                        )
+                    )
+        elif f_mode == "gating_wbf":
+            n_v4 = len(resolved_conf_types)
+            for idx, ct in enumerate(resolved_conf_types, start=1):
+                canonical = f"gating_wbf_{ct}"
+                key = "gating_wbf" if n_v4 == 1 else canonical
+                mode_id = "E9" if n_v4 == 1 else f"E9.{idx}"
+                desc = (
+                    FUSION_DESCRIPTIONS["gating_wbf"]
+                    if (n_v4 == 1 and ct == "avg")
+                    else f"{FUSION_DESCRIPTIONS['gating_wbf']} ({ct})"
+                )
+                configs.append(
+                    FusionConfig(
+                        key=key,
+                        mode_id=mode_id,
+                        fusion_mode="gating_wbf",
+                        fusion_config=canonical,
+                        wbf_conf_type=ct,
+                        temperature=v4_temp,
+                        description=desc,
+                    )
+                )
+        else:
+            raise ValueError(f"Unsupported fusion mode: {f_mode}")
+
+    # Guarantee unique identifiers across all expanded configurations
+    if len({c.key for c in configs}) != len(configs):
+        raise RuntimeError(f"Duplicate fusion configuration keys detected: {[c.key for c in configs]}")
+    if len({c.mode_id for c in configs}) != len(configs):
+        raise RuntimeError(f"Duplicate fusion mode_ids detected: {[c.mode_id for c in configs]}")
+    return configs
 
 
 def resolve_eval_modes(modes: Sequence[str] | str | None) -> list[str]:
@@ -152,6 +298,7 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         args: dict | None = None,
         _callbacks: dict | None = None,
     ) -> None:
+        """Initialize EnsembleDefenseValidator with default V1-V4 fusion parameters."""
         super().__init__(dataloader, save_dir, args, _callbacks)
         self.gating_network: GatingNetwork | None = None
         self.gating_meta: dict[str, Any] = {}
@@ -162,6 +309,11 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         self.fusion_wbf_iou: float = 0.55
         self.wbf_skip_box_thr: float = 0.001
         self.wbf_conf_type: str = "avg"
+        self.wbf_conf_types: list[str] | str | None = None
+        self.confidence_strategy: str = "mean"
+        self.confidence_strategies: list[str] | str | None = None
+        self.confidence_topk: int = 10
+        self.confidence_threshold: float = 0.25
         self.temperature: float = 0.2
         self.gating_temperature: float = 0.2
         self.save_branch_preds: bool = False
@@ -171,6 +323,12 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         # Per-run state
         self._active_eval_modes: list[str] = []
         self._active_fusion_modes: list[str] = []
+        self._active_wbf_conf_types: list[str] = ["avg"]
+        self._active_confidence_strategies: list[str] = ["mean"]
+        self._active_confidence_topk: int = 10
+        self._active_confidence_threshold: float = 0.25
+        self._active_fusion_configs: list[FusionConfig] = []
+        self._active_fusion_config_map: dict[str, FusionConfig] = {}
         self._active_reported_modes: list[str] = []
         self._active_stat_modes: list[str] = []
         self._current_attack: str = "clean"
@@ -180,6 +338,13 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
 
     def _init_runtime_stats(self) -> None:
         """Reset synchronized runtime tracking accumulators."""
+        active_v3_strats = list(
+            dict.fromkeys(
+                cfg.confidence_strategy
+                for cfg in self._active_fusion_configs
+                if cfg.fusion_mode == "confidence_wbf" and cfg.confidence_strategy is not None
+            )
+        )
         self._runtime_stats = {
             "attack_generation_time_sec": 0.0,
             "fgd_preprocessing_time_sec": 0.0,
@@ -187,7 +352,8 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             "stn_unwarp_time_sec": 0.0,
             "per_branch_yolo_inference_time_sec": {b: 0.0 for b in BRANCH_ORDER},
             "extra_mode_time_sec": {"fgd_stn": 0.0, "stn_fgd": 0.0},
-            "fusion_time_sec": {m: 0.0 for m in VALID_FUSION_MODES},
+            "confidence_weight_time_sec": {s: 0.0 for s in active_v3_strats},
+            "fusion_time_sec": {cfg.key: 0.0 for cfg in self._active_fusion_configs},
             "gating_feature_extraction_time_sec": 0.0,
             "gating_network_inference_time_sec": 0.0,
             "num_images_evaluated": {},
@@ -322,7 +488,7 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         self,
         image_id: str,
         attack: str,
-        fusion_mode: str,
+        cfg: FusionConfig,
         quality: Sequence[float] | None,
         weights: Sequence[float],
     ) -> None:
@@ -334,13 +500,20 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             {
                 "image_id": image_id,
                 "attack": attack,
-                "fusion_mode": fusion_mode,
+                "fusion_mode": cfg.fusion_mode,
+                "fusion_config": cfg.fusion_config,
+                "wbf_conf_type": cfg.wbf_conf_type or "",
+                "confidence_strategy": cfg.confidence_strategy or "",
+                "confidence_topk": "" if cfg.confidence_topk is None else cfg.confidence_topk,
+                "confidence_threshold": "" if cfg.confidence_threshold is None else cfg.confidence_threshold,
+                "temperature": "" if cfg.temperature is None else cfg.temperature,
                 "quality_none": q_vals[0],
                 "quality_fgd": q_vals[1],
                 "quality_stn": q_vals[2],
                 "weight_none": float(weights[0]),
                 "weight_fgd": float(weights[1]),
                 "weight_stn": float(weights[2]),
+                "_config_key": cfg.key,
             }
         )
 
@@ -351,7 +524,7 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         batch: dict,
         att_batch: dict,
     ) -> None:
-        """Evaluate shared ensemble branches, optional E1-E5 modes, and V1-V4 fusion modes."""
+        """Evaluate shared ensemble branches, optional E1-E5 modes, and V1-V4 fusion configurations."""
         b_size, _, h, w = att_batch["img"].shape
         im_files = batch.get("im_file")
         image_ids = [
@@ -359,12 +532,12 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             for i in range(b_size)
         ]
 
-        # 1. Run shared three branches if any fusion mode is active
+        # 1. Run shared three branches if any fusion configuration is active
         raw_branch_preds: dict[str, list[torch.Tensor]] = {}
         fgd_images: torch.Tensor | None = None
         stn_pred_matrices: torch.Tensor | None = None
 
-        if self._active_fusion_modes:
+        if self._active_fusion_configs:
             raw_branch_preds, fgd_images, stn_pred_matrices = self._run_three_branches(att_batch, batch["clean_img"])
             for branch in BRANCH_ORDER:
                 self.update_mode_metrics(branch, raw_branch_preds[branch], att_batch)
@@ -390,10 +563,10 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 self._runtime_stats["extra_mode_time_sec"][e_mode] += dt_extra
             self.update_mode_metrics(e_mode, preds, att_batch)
 
-        if not self._active_fusion_modes:
+        if not self._active_fusion_configs:
             return
 
-        # 3. Sanitize non-mutating copies for ensemble fusion & gating feature extraction
+        # 3. Sanitize non-mutating copies once for all fusion configurations & gating feature extraction
         clean_branch_preds: dict[str, list[torch.Tensor]] = {
             b: [
                 sanitize_predictions(raw_branch_preds[b][si], height=h, width=w, sort_desc=True) for si in range(b_size)
@@ -403,10 +576,10 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         conf_thres = float(getattr(self.args, "conf", 0.001))
         max_det = int(getattr(self.args, "max_det", 300))
 
-        # 4. Precompute V4 gating qualities if gating_wbf is requested
+        # 4. Precompute V4 gating qualities once per batch if gating_wbf is requested
         gating_qualities: torch.Tensor | None = None
         gating_weights_batch: torch.Tensor | None = None
-        if "gating_wbf" in self._active_fusion_modes:
+        if any(cfg.fusion_mode == "gating_wbf" for cfg in self._active_fusion_configs):
             assert fgd_images is not None and stn_pred_matrices is not None
             assert self.gating_network is not None
             features, dt_feat = self._timed_call(
@@ -432,17 +605,51 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             (gating_qualities, gating_weights_batch), dt_mlp = self._timed_call(_run_gating)
             self._runtime_stats["gating_network_inference_time_sec"] += dt_mlp
 
-        # 5. Execute requested fusion modes on clean branch predictions
+        # 5. Precompute and cache V3 quality scores and softmax weights once per strategy per image
+        quality_cache: dict[str, list[torch.Tensor]] = {}
+        weight_cache: dict[str, list[torch.Tensor]] = {}
+        active_v3_strategies = list(
+            dict.fromkeys(
+                cfg.confidence_strategy
+                for cfg in self._active_fusion_configs
+                if cfg.fusion_mode == "confidence_wbf" and cfg.confidence_strategy is not None
+            )
+        )
+        for strat in active_v3_strategies:
+
+            def _compute_strategy_batch_weights(strategy_name=strat):
+                q_list: list[torch.Tensor] = []
+                w_list: list[torch.Tensor] = []
+                for si in range(b_size):
+                    per_img_preds = [clean_branch_preds[b][si] for b in BRANCH_ORDER]
+                    wts, qual = compute_confidence_weights(
+                        per_img_preds,
+                        temperature=self.temperature,
+                        strategy=strategy_name,
+                        topk=self._active_confidence_topk,
+                        confidence_threshold=self._active_confidence_threshold,
+                        return_quality=True,
+                    )
+                    q_list.append(qual)
+                    w_list.append(wts)
+                return q_list, w_list
+
+            (q_list, w_list), dt_wt = self._timed_call(_compute_strategy_batch_weights)
+            self._runtime_stats["confidence_weight_time_sec"][strat] += dt_wt
+            quality_cache[strat] = q_list
+            weight_cache[strat] = w_list
+
+        # 6. Execute every requested fusion configuration on shared clean branch predictions
         v2_weight_sum = sum(float(w) for w in self.fusion_weights)
         v2_norm_weights = [float(w) / v2_weight_sum for w in self.fusion_weights]
 
-        for f_mode in self._active_fusion_modes:
+        for cfg in self._active_fusion_configs:
 
-            def _fuse_batch(mode_name=f_mode):
+            def _fuse_batch(fusion_cfg: FusionConfig = cfg):
                 out_preds: list[torch.Tensor] = []
                 for si in range(b_size):
                     per_img_preds = [clean_branch_preds[b][si] for b in BRANCH_ORDER]
-                    if mode_name == "nms":
+                    if fusion_cfg.fusion_mode == "nms":
                         fused = fuse_nms(
                             per_img_preds,
                             iou_thr=self.fusion_nms_iou,
@@ -451,7 +658,8 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                             height=h,
                             width=w,
                         )
-                    elif mode_name == "wbf":
+                    elif fusion_cfg.fusion_mode == "wbf":
+                        assert fusion_cfg.wbf_conf_type is not None
                         fused = fuse_wbf(
                             per_img_preds,
                             height=h,
@@ -459,62 +667,64 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                             weights=self.fusion_weights,
                             iou_thr=self.fusion_wbf_iou,
                             skip_box_thr=self.wbf_skip_box_thr,
-                            conf_type=self.wbf_conf_type,
+                            conf_type=fusion_cfg.wbf_conf_type,
                             max_det=max_det,
                             conf_thres=conf_thres,
                         )
-                        self._record_fusion_weight_row(image_ids[si], attack, "wbf", None, v2_norm_weights)
-                    elif mode_name == "confidence_wbf":
-                        fused, qual, wts = fuse_confidence_wbf(
+                        self._record_fusion_weight_row(image_ids[si], attack, fusion_cfg, None, v2_norm_weights)
+                    elif fusion_cfg.fusion_mode == "confidence_wbf":
+                        assert fusion_cfg.confidence_strategy is not None and fusion_cfg.wbf_conf_type is not None
+                        qual = quality_cache[fusion_cfg.confidence_strategy][si]
+                        wts = weight_cache[fusion_cfg.confidence_strategy][si]
+                        fused = fuse_wbf(
                             per_img_preds,
                             height=h,
                             width=w,
-                            temperature=self.temperature,
+                            weights=wts.detach().cpu().tolist(),
                             iou_thr=self.fusion_wbf_iou,
                             skip_box_thr=self.wbf_skip_box_thr,
-                            conf_type=self.wbf_conf_type,
+                            conf_type=fusion_cfg.wbf_conf_type,
                             max_det=max_det,
                             conf_thres=conf_thres,
-                            return_details=True,
                         )
                         self._record_fusion_weight_row(
                             image_ids[si],
                             attack,
-                            "confidence_wbf",
+                            fusion_cfg,
                             qual.detach().cpu().tolist(),
                             wts.detach().cpu().tolist(),
                         )
-                    elif mode_name == "gating_wbf":
+                    elif fusion_cfg.fusion_mode == "gating_wbf":
                         assert gating_qualities is not None and gating_weights_batch is not None
+                        assert fusion_cfg.wbf_conf_type is not None
                         qual_si = gating_qualities[si]
                         wts_si = gating_weights_batch[si]
-                        fused = fuse_gating_wbf(
+                        fused = fuse_wbf(
                             per_img_preds,
-                            quality=qual_si,
                             height=h,
                             width=w,
-                            temperature=self.gating_temperature,
+                            weights=wts_si.detach().cpu().tolist(),
                             iou_thr=self.fusion_wbf_iou,
                             skip_box_thr=self.wbf_skip_box_thr,
-                            conf_type=self.wbf_conf_type,
+                            conf_type=fusion_cfg.wbf_conf_type,
                             max_det=max_det,
                             conf_thres=conf_thres,
                         )
                         self._record_fusion_weight_row(
                             image_ids[si],
                             attack,
-                            "gating_wbf",
+                            fusion_cfg,
                             qual_si.detach().cpu().tolist(),
                             wts_si.detach().cpu().tolist(),
                         )
                     else:
-                        raise ValueError(f"Unsupported fusion mode: {mode_name}")
+                        raise ValueError(f"Unsupported fusion mode: {fusion_cfg.fusion_mode}")
                     out_preds.append(fused)
                 return out_preds
 
             fused_batch, dt_fuse = self._timed_call(_fuse_batch)
-            self._runtime_stats["fusion_time_sec"][f_mode] += dt_fuse
-            self.update_mode_metrics(f_mode, fused_batch, att_batch)
+            self._runtime_stats["fusion_time_sec"][cfg.key] += dt_fuse
+            self.update_mode_metrics(cfg.key, fused_batch, att_batch)
 
     def evaluate_all(
         self,
@@ -522,8 +732,12 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         attacks: Sequence[str] | str = "all",
         seed: int = 0,
         fusion: Sequence[str] | str = "nms",
+        wbf_conf_types: Sequence[str] | str | None = None,
+        confidence_strategies: Sequence[str] | str | None = None,
+        confidence_topk: int | None = None,
+        confidence_threshold: float | None = None,
     ) -> dict[str, Any]:
-        """Run multi-branch evaluation across selected E1-E5 and V1-V4 fusion modes."""
+        """Run multi-branch evaluation across selected E1-E5 and V1-V4 fusion configurations."""
         atks = []
         if hasattr(self, "attackers") and isinstance(self.attackers, dict):
             atks.extend(self.attackers.values())
@@ -537,6 +751,10 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 fusion=fusion,
                 attacks=attacks,
                 seed=int(seed),
+                wbf_conf_types=wbf_conf_types,
+                confidence_strategies=confidence_strategies,
+                confidence_topk=confidence_topk,
+                confidence_threshold=confidence_threshold,
             )
 
     def _execute_ensemble_evaluate_all(
@@ -545,18 +763,58 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         fusion: Sequence[str] | str = "nms",
         attacks: Sequence[str] | str = "all",
         seed: int = 0,
+        wbf_conf_types: Sequence[str] | str | None = None,
+        confidence_strategies: Sequence[str] | str | None = None,
+        confidence_topk: int | None = None,
+        confidence_threshold: float | None = None,
     ) -> dict[str, Any]:
         eval_modes = resolve_eval_modes(modes)
         fusion_modes = resolve_fusion_modes(fusion)
         sel_attacks = resolve_attacks(attacks)
 
+        raw_conf_types = (
+            wbf_conf_types
+            if wbf_conf_types is not None
+            else (self.wbf_conf_types if self.wbf_conf_types is not None else self.wbf_conf_type)
+        )
+        raw_strategies = (
+            confidence_strategies
+            if confidence_strategies is not None
+            else (self.confidence_strategies if self.confidence_strategies is not None else self.confidence_strategy)
+        )
+        eff_topk = self.confidence_topk if confidence_topk is None else confidence_topk
+        eff_thr = self.confidence_threshold if confidence_threshold is None else confidence_threshold
+
+        resolved_conf_types = resolve_wbf_conf_types(raw_conf_types)
+        resolved_strategies = resolve_confidence_strategies(raw_strategies)
+        eff_topk_i = validate_confidence_topk(eff_topk)
+        eff_thr_f = validate_confidence_threshold(eff_thr)
+
         self._validate_requirements(eval_modes, fusion_modes)
+
+        fusion_configs = expand_fusion_configurations(
+            fusion_modes=fusion_modes,
+            wbf_conf_types=resolved_conf_types,
+            confidence_strategies=resolved_strategies,
+            confidence_topk=eff_topk_i,
+            confidence_threshold=eff_thr_f,
+            temperature=self.temperature,
+            gating_temperature=self.gating_temperature,
+        )
 
         self._active_eval_modes = eval_modes
         self._active_fusion_modes = fusion_modes
-        self._active_reported_modes = list(dict.fromkeys([*eval_modes, *fusion_modes]))
-        if fusion_modes:
-            self._active_stat_modes = list(dict.fromkeys([*BRANCH_ORDER, *eval_modes, *fusion_modes]))
+        self._active_wbf_conf_types = resolved_conf_types
+        self._active_confidence_strategies = resolved_strategies
+        self._active_confidence_topk = eff_topk_i
+        self._active_confidence_threshold = eff_thr_f
+        self._active_fusion_configs = fusion_configs
+        self._active_fusion_config_map = {cfg.key: cfg for cfg in fusion_configs}
+
+        fusion_keys = [cfg.key for cfg in fusion_configs]
+        self._active_reported_modes = list(dict.fromkeys([*eval_modes, *fusion_keys]))
+        if fusion_configs:
+            self._active_stat_modes = list(dict.fromkeys([*BRANCH_ORDER, *eval_modes, *fusion_keys]))
         else:
             self._active_stat_modes = list(eval_modes)
 
@@ -567,6 +825,11 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         LOGGER.info("Starting Multi-Branch Adaptive Adversarial Defense Evaluation")
         LOGGER.info(f"Reported E1-E5 Modes: {eval_modes if eval_modes else 'none (fusion_only)'}")
         LOGGER.info(f"Fusion Modes (V1-V4): {fusion_modes if fusion_modes else 'none'}")
+        if fusion_configs:
+            LOGGER.info(
+                f"WBF Conf Types: {resolved_conf_types} | V3 Strategies: {resolved_strategies} "
+                f"(topk={eff_topk_i}, thr={eff_thr_f}) | Expanded Fusion Configs: {len(fusion_configs)}"
+            )
         LOGGER.info(f"Selected Attacks: {sel_attacks} | Seed: {seed}")
 
         self.guidance_model.eval().requires_grad_(False)
@@ -595,7 +858,9 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         self._finalize_runtime_metrics()
 
         reported_raw = {a: {m: all_raw_results[a][m] for m in self._active_reported_modes} for a in sel_attacks}
-        branch_raw = {a: {b: all_raw_results[a][b] for b in BRANCH_ORDER} for a in sel_attacks} if fusion_modes else {}
+        branch_raw = (
+            {a: {b: all_raw_results[a][b] for b in BRANCH_ORDER} for a in sel_attacks} if fusion_configs else {}
+        )
 
         summary = self.build_ensemble_summary(
             reported_raw,
@@ -623,16 +888,26 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         )
         indiv: dict[str, float] = {}
         standalone: dict[str, float] = {}
-        for m in self._active_fusion_modes:
-            alg_t = float(rt["fusion_time_sec"].get(m, 0.0))
-            if m == "gating_wbf":
-                alg_t += float(rt["gating_feature_extraction_time_sec"]) + float(
-                    rt["gating_network_inference_time_sec"]
-                )
-            indiv[m] = alg_t
-            standalone[m] = shared_branch + alg_t
+        gating_overhead = float(rt["gating_feature_extraction_time_sec"]) + float(
+            rt["gating_network_inference_time_sec"]
+        )
+        for cfg in self._active_fusion_configs:
+            wbf_t = float(rt["fusion_time_sec"].get(cfg.key, 0.0))
+            weight_t = 0.0
+            if cfg.fusion_mode == "confidence_wbf" and cfg.confidence_strategy is not None:
+                weight_t = float(rt["confidence_weight_time_sec"].get(cfg.confidence_strategy, 0.0))
+            elif cfg.fusion_mode == "gating_wbf":
+                weight_t = gating_overhead
+            alg_t = wbf_t + weight_t
+            indiv[cfg.key] = alg_t
+            standalone[cfg.key] = shared_branch + alg_t
 
-        total_defense = shared_branch + sum(indiv.values())
+        total_weight_overhead = sum(float(v) for v in rt["confidence_weight_time_sec"].values())
+        if any(cfg.fusion_mode == "gating_wbf" for cfg in self._active_fusion_configs):
+            total_weight_overhead += gating_overhead
+        total_fusion_exec = sum(float(rt["fusion_time_sec"].get(cfg.key, 0.0)) for cfg in self._active_fusion_configs)
+        total_defense = shared_branch + total_weight_overhead + total_fusion_exec
+
         rt["shared_inference_runtime_sec"] = shared_branch
         rt["individual_fusion_algorithm_runtime_sec"] = indiv
         rt["standalone_estimated_defense_runtime_sec"] = standalone
@@ -643,17 +918,41 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         raw_results: dict[str, dict[str, dict[str, float]]],
         modes: Sequence[str],
         attacks: Sequence[str],
+        config_map: dict[str, FusionConfig] | None = None,
     ) -> list[dict[str, Any]]:
         """Build mode summary rows with complete-only Robust Average and Worst-case mAP."""
         is_complete = all(a in attacks for a in COMPLETE_ROBUST_ATTACKS)
         rows: list[dict[str, Any]] = []
         for m in modes:
-            row: dict[str, Any] = {
-                "mode_id": ALL_MODE_LABELS.get(m, m),
-                "mode": m,
-                "description": ALL_MODE_DESCRIPTIONS.get(m, m),
-                "summary_status": "complete" if is_complete else "incomplete",
-            }
+            cfg = config_map.get(m) if config_map else None
+            if cfg is not None:
+                row: dict[str, Any] = {
+                    "mode_id": cfg.mode_id,
+                    "mode": cfg.key,
+                    "fusion_mode": cfg.fusion_mode,
+                    "fusion_config": cfg.fusion_config,
+                    "wbf_conf_type": cfg.wbf_conf_type,
+                    "confidence_strategy": cfg.confidence_strategy,
+                    "confidence_topk": cfg.confidence_topk,
+                    "confidence_threshold": cfg.confidence_threshold,
+                    "temperature": cfg.temperature,
+                    "description": cfg.description,
+                    "summary_status": "complete" if is_complete else "incomplete",
+                }
+            else:
+                row = {
+                    "mode_id": ALL_MODE_LABELS.get(m, m),
+                    "mode": m,
+                    "fusion_mode": None,
+                    "fusion_config": None,
+                    "wbf_conf_type": None,
+                    "confidence_strategy": None,
+                    "confidence_topk": None,
+                    "confidence_threshold": None,
+                    "temperature": None,
+                    "description": ALL_MODE_DESCRIPTIONS.get(m, m),
+                    "summary_status": "complete" if is_complete else "incomplete",
+                }
             for a in attacks:
                 m_res = raw_results.get(a, {}).get(m, {})
                 row[f"{a}_mAP50"] = m_res.get("mAP50", 0.0)
@@ -677,45 +976,128 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             rows.append(row)
         return rows
 
-    def _compute_fusion_weights_summary(self) -> dict[str, dict[str, Any]]:
-        """Aggregate per-attack and per-fusion-mode branch weight statistics."""
-        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        for r in self._fusion_weight_rows:
-            grouped.setdefault((r["attack"], r["fusion_mode"]), []).append(r)
-
-        summary: dict[str, dict[str, Any]] = {}
-        for (attack, f_mode), rows in grouped.items():
-            atk_dict = summary.setdefault(attack, {})
-            w_arr = np.array([[r["weight_none"], r["weight_fgd"], r["weight_stn"]] for r in rows], dtype=np.float64)
-            entry: dict[str, Any] = {
-                "num_images": len(rows),
-                "weights": {},
-            }
-            for idx, b in enumerate(BRANCH_ORDER):
-                col = w_arr[:, idx]
-                entry["weights"][b] = {
-                    "mean": float(col.mean()),
-                    "std": float(col.std(ddof=0)),
-                    "min": float(col.min()),
-                    "max": float(col.max()),
+    @staticmethod
+    def _aggregate_weight_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """Compute mean, std, min, max weight (and optional quality) stats for a list of rows."""
+        w_arr = np.array([[r["weight_none"], r["weight_fgd"], r["weight_stn"]] for r in rows], dtype=np.float64)
+        entry: dict[str, Any] = {
+            "num_images": len(rows),
+            "weights": {
+                b: {
+                    "mean": float(w_arr[:, idx].mean()),
+                    "std": float(w_arr[:, idx].std(ddof=0)),
+                    "min": float(w_arr[:, idx].min()),
+                    "max": float(w_arr[:, idx].max()),
                 }
+                for idx, b in enumerate(BRANCH_ORDER)
+            },
+        }
+        if rows[0]["quality_none"] != "":
+            q_arr = np.array(
+                [[float(r["quality_none"]), float(r["quality_fgd"]), float(r["quality_stn"])] for r in rows],
+                dtype=np.float64,
+            )
+            entry["qualities"] = {
+                b: {
+                    "mean": float(q_arr[:, idx].mean()),
+                    "std": float(q_arr[:, idx].std(ddof=0)),
+                    "min": float(q_arr[:, idx].min()),
+                    "max": float(q_arr[:, idx].max()),
+                }
+                for idx, b in enumerate(BRANCH_ORDER)
+            }
+        return entry
 
-            if rows[0]["quality_none"] != "":
-                q_arr = np.array(
-                    [[float(r["quality_none"]), float(r["quality_fgd"]), float(r["quality_stn"])] for r in rows],
-                    dtype=np.float64,
-                )
-                entry["qualities"] = {}
-                for idx, b in enumerate(BRANCH_ORDER):
-                    col = q_arr[:, idx]
-                    entry["qualities"][b] = {
-                        "mean": float(col.mean()),
-                        "std": float(col.std(ddof=0)),
-                        "min": float(col.min()),
-                        "max": float(col.max()),
-                    }
-            atk_dict[f_mode] = entry
-        return summary
+    def _compute_fusion_weights_summary(self) -> dict[str, Any]:
+        """Aggregate branch weight stats by attack, fusion config, confidence strategy, and WBF conf type."""
+        if not self._fusion_weight_rows:
+            return {
+                "by_attack_and_config": {},
+                "by_fusion_config": {},
+                "by_confidence_strategy": {},
+                "by_wbf_conf_type": {},
+            }
+
+        by_attack_and_config: dict[str, dict[str, Any]] = {}
+        grouped_ac: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        grouped_cfg: dict[str, list[dict[str, Any]]] = {}
+        grouped_strat: dict[str, list[dict[str, Any]]] = {}
+        grouped_ct: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
+        for r in self._fusion_weight_rows:
+            cfg_key = r["_config_key"]
+            grouped_ac.setdefault((r["attack"], cfg_key), []).append(r)
+            grouped_cfg.setdefault(cfg_key, []).append(r)
+            if r["confidence_strategy"]:
+                grouped_strat.setdefault(r["confidence_strategy"], []).append(r)
+            if r["wbf_conf_type"]:
+                grouped_ct.setdefault((r["wbf_conf_type"], cfg_key), []).append(r)
+
+        def _cfg_meta(sample_row: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "fusion_mode": sample_row["fusion_mode"],
+                "fusion_config": sample_row["fusion_config"],
+                "wbf_conf_type": sample_row["wbf_conf_type"] or None,
+                "confidence_strategy": sample_row["confidence_strategy"] or None,
+                "confidence_topk": None if sample_row["confidence_topk"] == "" else sample_row["confidence_topk"],
+                "confidence_threshold": (
+                    None if sample_row["confidence_threshold"] == "" else sample_row["confidence_threshold"]
+                ),
+                "temperature": None if sample_row["temperature"] == "" else sample_row["temperature"],
+            }
+
+        for (attack, cfg_key), rows in grouped_ac.items():
+            entry = {**_cfg_meta(rows[0]), **self._aggregate_weight_rows(rows)}
+            by_attack_and_config.setdefault(attack, {})[cfg_key] = entry
+
+        by_fusion_config: dict[str, Any] = {}
+        for cfg_key, rows in grouped_cfg.items():
+            per_atk: dict[str, Any] = {}
+            for r in rows:
+                per_atk.setdefault(r["attack"], []).append(r)
+            by_fusion_config[cfg_key] = {
+                **_cfg_meta(rows[0]),
+                **self._aggregate_weight_rows(rows),
+                "by_attack": {a: self._aggregate_weight_rows(arows) for a, arows in per_atk.items()},
+            }
+
+        by_confidence_strategy: dict[str, Any] = {}
+        for strat, rows in grouped_strat.items():
+            # Deduplicate across WBF conf types (same strategy shares identical weights/qualities per image)
+            first_ct = rows[0]["wbf_conf_type"]
+            dedup_rows = [r for r in rows if r["wbf_conf_type"] == first_ct]
+            per_atk_strat: dict[str, list[dict[str, Any]]] = {}
+            for r in dedup_rows:
+                per_atk_strat.setdefault(r["attack"], []).append(r)
+            sample = dedup_rows[0]
+            by_confidence_strategy[strat] = {
+                "confidence_strategy": strat,
+                "confidence_topk": None if sample["confidence_topk"] == "" else sample["confidence_topk"],
+                "confidence_threshold": None
+                if sample["confidence_threshold"] == ""
+                else sample["confidence_threshold"],
+                "temperature": None if sample["temperature"] == "" else sample["temperature"],
+                **self._aggregate_weight_rows(dedup_rows),
+                "by_attack": {a: self._aggregate_weight_rows(arows) for a, arows in per_atk_strat.items()},
+            }
+
+        by_wbf_conf_type: dict[str, dict[str, Any]] = {}
+        for (ct, cfg_key), rows in grouped_ct.items():
+            per_atk_ct: dict[str, list[dict[str, Any]]] = {}
+            for r in rows:
+                per_atk_ct.setdefault(r["attack"], []).append(r)
+            by_wbf_conf_type.setdefault(ct, {})[cfg_key] = {
+                **_cfg_meta(rows[0]),
+                **self._aggregate_weight_rows(rows),
+                "by_attack": {a: self._aggregate_weight_rows(arows) for a, arows in per_atk_ct.items()},
+            }
+
+        return {
+            "by_attack_and_config": by_attack_and_config,
+            "by_fusion_config": by_fusion_config,
+            "by_confidence_strategy": by_confidence_strategy,
+            "by_wbf_conf_type": by_wbf_conf_type,
+        }
 
     def build_ensemble_summary(
         self,
@@ -725,7 +1107,7 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         branch_results: dict[str, dict[str, dict[str, float]]] | None = None,
     ) -> dict[str, Any]:
         """Build consolidated E1-E9 summary with robust averages, branch metrics, weights, and runtime."""
-        mode_table = self._build_mode_table(raw_results, modes, attacks)
+        mode_table = self._build_mode_table(raw_results, modes, attacks, config_map=self._active_fusion_config_map)
         branch_table = self._build_mode_table(branch_results, list(BRANCH_ORDER), attacks) if branch_results else []
 
         flat_results: dict[str, float] = {}
@@ -734,6 +1116,19 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 m_res = raw_results.get(a, {}).get(m, {})
                 flat_results[f"{a}/{m}/mAP50"] = m_res.get("mAP50", 0.0)
                 flat_results[f"{a}/{m}/mAP50-95"] = m_res.get("mAP50-95", 0.0)
+
+        config_payload = dict(self.run_config_metadata)
+        config_payload.setdefault("eval_modes", list(self._active_eval_modes))
+        config_payload.setdefault("fusion_modes", list(self._active_fusion_modes))
+        config_payload["wbf_conf_types"] = list(self._active_wbf_conf_types)
+        config_payload["confidence_strategies"] = list(self._active_confidence_strategies)
+        config_payload["confidence_topk"] = int(self._active_confidence_topk)
+        config_payload["confidence_threshold"] = float(self._active_confidence_threshold)
+        config_payload["v3_temperature"] = float(self.temperature)
+        config_payload["v4_temperature"] = float(self.gating_temperature)
+        config_payload["expanded_fusion_configurations"] = [c.to_dict() for c in self._active_fusion_configs]
+        config_payload["total_fusion_configurations"] = len(self._active_fusion_configs)
+        config_payload["total_configurations"] = len(self._active_reported_modes)
 
         return {
             "modes": modes,
@@ -744,10 +1139,11 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             "branch_results": branch_results or {},
             "branch_table": branch_table,
             "flat_results": flat_results,
+            "fusion_configurations": [c.to_dict() for c in self._active_fusion_configs],
             "attack_diagnostics": getattr(self, "attack_diagnostics", {}),
             "fusion_weights_summary": self._compute_fusion_weights_summary(),
             "runtime_metrics": self._runtime_stats,
-            "config": self.run_config_metadata,
+            "config": config_payload,
         }
 
     def print_summary_table(self, summary: dict[str, Any]) -> None:
@@ -757,26 +1153,32 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         raw = summary["raw_results"]
         table_rows = {r["mode"]: r for r in summary.get("mode_table", [])}
 
-        LOGGER.info("\n" + "=" * 115)
-        LOGGER.info("MULTI-BRANCH ADAPTIVE ADVERSARIAL DEFENSE RESULTS (mAP50 / mAP50-95)")
-        LOGGER.info("=" * 115)
-
+        id_w = max(4, max((len(str(r.get("mode_id", ""))) for r in table_rows.values()), default=4))
+        mode_w = max(15, max((len(m) for m in modes), default=15))
+        desc_w = max(32, max((len(str(r.get("description", ""))) for r in table_rows.values()), default=32))
         col_w = 17
         cols = [a.upper() for a in attacks] + ["ROBUST AVG", "WORST CASE"]
-        header = f"{'ID':<4} | {'Mode':<15} | {'Description':<32} | " + " | ".join(f"{c:^{col_w}}" for c in cols)
+        header = f"{'ID':<{id_w}} | {'Mode':<{mode_w}} | {'Description':<{desc_w}} | " + " | ".join(
+            f"{c:^{col_w}}" for c in cols
+        )
+        sep_w = max(115, len(header))
+
+        LOGGER.info("\n" + "=" * sep_w)
+        LOGGER.info("MULTI-BRANCH ADAPTIVE ADVERSARIAL DEFENSE RESULTS (mAP50 / mAP50-95)")
+        LOGGER.info("=" * sep_w)
         LOGGER.info(header)
         LOGGER.info("-" * len(header))
 
         for m in modes:
-            mid = ALL_MODE_LABELS.get(m, "-")
-            desc = ALL_MODE_DESCRIPTIONS.get(m, m)
+            row = table_rows.get(m, {})
+            mid = str(row.get("mode_id", ALL_MODE_LABELS.get(m, "-")))
+            desc = str(row.get("description", ALL_MODE_DESCRIPTIONS.get(m, m)))
             cells = []
             for a in attacks:
                 res = raw.get(a, {}).get(m, {})
                 val_str = f"{res.get('mAP50', 0.0):.4f} / {res.get('mAP50-95', 0.0):.4f}"
                 cells.append(f"{val_str:^{col_w}}")
 
-            row = table_rows.get(m, {})
             if row.get("summary_status") == "complete":
                 ra_str = f"{row['robust_avg_mAP50']:.4f} / {row['robust_avg_mAP50_95']:.4f}"
                 wc_str = f"{row['worst_case_mAP50']:.4f} / {row['worst_case_mAP50_95']:.4f}"
@@ -786,9 +1188,9 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
             cells.append(f"{ra_str:^{col_w}}")
             cells.append(f"{wc_str:^{col_w}}")
 
-            LOGGER.info(f"{mid:<4} | {m:<15} | {desc:<32} | " + " | ".join(cells))
+            LOGGER.info(f"{mid:<{id_w}} | {m:<{mode_w}} | {desc:<{desc_w}} | " + " | ".join(cells))
 
-        LOGGER.info("=" * 115 + "\n")
+        LOGGER.info("=" * sep_w + "\n")
 
     @staticmethod
     def _write_table_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -825,6 +1227,12 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 "image_id",
                 "attack",
                 "fusion_mode",
+                "fusion_config",
+                "wbf_conf_type",
+                "confidence_strategy",
+                "confidence_topk",
+                "confidence_threshold",
+                "temperature",
                 "quality_none",
                 "quality_fgd",
                 "quality_stn",
@@ -833,7 +1241,7 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 "weight_stn",
             ]
             with open(save_dir / "fusion_weights.csv", "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=weight_fields)
+                writer = csv.DictWriter(f, fieldnames=weight_fields, extrasaction="ignore")
                 writer.writeheader()
                 for row in self._fusion_weight_rows:
                     writer.writerow(row)
@@ -870,7 +1278,12 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
         attacks: Sequence[str] | str = "all",
         seed: int | None = None,
         fusion: Sequence[str] | str = "nms",
+        wbf_conf_types: Sequence[str] | str | None = None,
+        confidence_strategies: Sequence[str] | str | None = None,
+        confidence_topk: int | None = None,
+        confidence_threshold: float | None = None,
     ) -> dict[str, Any]:
+        """Run multi-branch ensemble defense evaluation using trainer or validator seed."""
         if seed is None:
             if trainer is not None and getattr(getattr(trainer, "args", None), "seed", None) is not None:
                 seed = int(trainer.args.seed)
@@ -878,7 +1291,16 @@ class EnsembleDefenseValidator(UnifiedFGDSTNValidator):
                 seed = int(self.args.seed)
             else:
                 seed = 0
-        return self.evaluate_all(modes=modes, attacks=attacks, seed=int(seed), fusion=fusion)
+        return self.evaluate_all(
+            modes=modes,
+            attacks=attacks,
+            seed=int(seed),
+            fusion=fusion,
+            wbf_conf_types=wbf_conf_types,
+            confidence_strategies=confidence_strategies,
+            confidence_topk=confidence_topk,
+            confidence_threshold=confidence_threshold,
+        )
 
 
 __all__ = [
@@ -886,7 +1308,11 @@ __all__ = [
     "ALL_MODE_LABELS",
     "COMPLETE_ROBUST_ATTACKS",
     "EnsembleDefenseValidator",
+    "FusionConfig",
+    "expand_fusion_configurations",
     "resolve_attacks",
+    "resolve_confidence_strategies",
     "resolve_eval_modes",
     "resolve_fusion_modes",
+    "resolve_wbf_conf_types",
 ]

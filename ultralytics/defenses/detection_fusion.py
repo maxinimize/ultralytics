@@ -44,6 +44,86 @@ WBF_CONF_TYPES: tuple[str, ...] = (
     "absent_model_aware_avg",
 )
 
+VALID_CONFIDENCE_STRATEGIES: tuple[str, ...] = (
+    "mean",
+    "topk",
+    "threshold",
+    "topk_sum",
+)
+
+
+def canonicalize_wbf_conf_type(conf_type: str) -> str:
+    """Normalize and validate an official WBF confidence aggregation method."""
+    key = str(conf_type).strip().lower().replace("-", "_")
+    if key in WBF_CONF_TYPES:
+        return key
+    raise ValueError(f"Invalid WBF conf_type '{conf_type}'. Supported: {list(WBF_CONF_TYPES)}")
+
+
+def canonicalize_confidence_strategy(strategy: str) -> str:
+    """Normalize and validate a V3 branch confidence weighting strategy."""
+    key = str(strategy).strip().lower().replace("-", "_")
+    if key in VALID_CONFIDENCE_STRATEGIES:
+        return key
+    raise ValueError(
+        f"Invalid confidence strategy '{strategy}'. Supported strategies are: {list(VALID_CONFIDENCE_STRATEGIES)}"
+    )
+
+
+def resolve_wbf_conf_types(conf_types: Sequence[str] | str | None = "avg") -> list[str]:
+    """Resolve WBF confidence type selection (supporting multi-select and 'all') with order-preserving deduplication."""
+    if conf_types is None:
+        return ["avg"]
+    items = [conf_types] if isinstance(conf_types, str) else list(conf_types)
+    if not items:
+        raise ValueError(f"wbf_conf_type cannot be empty. Supported: {list(WBF_CONF_TYPES)} or 'all'")
+
+    resolved: list[str] = []
+    for item in items:
+        tok = str(item).strip().lower().replace("-", "_")
+        if tok == "all":
+            resolved.extend(WBF_CONF_TYPES)
+        else:
+            resolved.append(canonicalize_wbf_conf_type(item))
+    return list(dict.fromkeys(resolved))
+
+
+def resolve_confidence_strategies(strategies: Sequence[str] | str | None = "mean") -> list[str]:
+    """Resolve V3 confidence strategy selection (supporting multi-select and 'all') with deduplication."""
+    if strategies is None:
+        return ["mean"]
+    items = [strategies] if isinstance(strategies, str) else list(strategies)
+    if not items:
+        raise ValueError(
+            f"confidence_strategy cannot be empty. Supported: {list(VALID_CONFIDENCE_STRATEGIES)} or 'all'"
+        )
+
+    resolved: list[str] = []
+    for item in items:
+        tok = str(item).strip().lower().replace("-", "_")
+        if tok == "all":
+            resolved.extend(VALID_CONFIDENCE_STRATEGIES)
+        else:
+            resolved.append(canonicalize_confidence_strategy(item))
+    return list(dict.fromkeys(resolved))
+
+
+def validate_confidence_topk(topk: int) -> int:
+    """Validate that confidence top-K is a positive integer."""
+    if isinstance(topk, bool) or not isinstance(topk, (int, np.integer)) or int(topk) <= 0:
+        raise ValueError(f"confidence_topk must be a positive integer, got {topk!r}")
+    return int(topk)
+
+
+def validate_confidence_threshold(confidence_threshold: float) -> float:
+    """Validate that confidence threshold is a finite float in [0, 1]."""
+    if isinstance(confidence_threshold, bool):
+        raise TypeError(f"confidence_threshold must be a number, got bool ({confidence_threshold!r})")
+    thr = float(confidence_threshold)
+    if not math.isfinite(thr) or not (0.0 <= thr <= 1.0):
+        raise ValueError(f"confidence_threshold must be finite and in [0, 1], got {confidence_threshold}")
+    return thr
+
 
 def canonicalize_fusion_mode(mode: str) -> str:
     """Normalize a fusion mode string or alias to one of VALID_FUSION_MODES."""
@@ -136,6 +216,8 @@ def _validate_positive_weights(weights: Sequence[float], expected_len: int) -> l
 
 def _validate_temperature(temperature: float) -> float:
     """Validate softmax temperature is finite and strictly positive."""
+    if isinstance(temperature, bool):
+        raise TypeError(f"Temperature must be a number, got bool ({temperature!r})")
     temp = float(temperature)
     if not math.isfinite(temp) or temp <= 0.0:
         raise ValueError(f"Temperature must be finite and strictly positive, got {temperature}")
@@ -143,31 +225,78 @@ def _validate_temperature(temperature: float) -> float:
 
 
 def compute_weights_from_quality(quality: torch.Tensor, temperature: float = 0.2) -> torch.Tensor:
-    """Compute strictly positive normalized fusion weights from branch quality scores via softmax."""
+    """Compute strictly positive normalized fusion weights from branch quality scores via stable softmax."""
     temp = _validate_temperature(temperature)
     if not torch.is_tensor(quality):
         quality = torch.as_tensor(quality, dtype=torch.float32)
+    if quality.numel() == 0:
+        raise ValueError("quality tensor must not be empty")
     if not torch.isfinite(quality).all():
         raise ValueError(f"Branch quality scores contain non-finite values: {quality}")
 
-    weights = torch.softmax(quality.float() / temp, dim=-1)
+    q64 = quality.to(dtype=torch.float64)
+    q_shifted = q64 - q64.max(dim=-1, keepdim=True).values
+    logits = q_shifted / temp
+    weights = torch.softmax(logits, dim=-1)
+    if not torch.isfinite(weights).all():
+        raise ValueError(f"Non-finite weights computed from quality={quality} and temperature={temp}")
     if (weights <= 0.0).any():
         weights = weights.clamp(min=1e-12)
         weights = weights / weights.sum(dim=-1, keepdim=True)
-    return weights
+    return weights.to(dtype=torch.float32)
+
+
+def _compute_branch_quality(
+    scores: torch.Tensor,
+    strategy: str,
+    topk: int,
+    confidence_threshold: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Compute scalar branch quality score on [0, 1] for a single branch's detection confidences."""
+    if scores.numel() == 0:
+        return torch.tensor(0.0, device=device, dtype=torch.float32)
+
+    if strategy == "mean":
+        q = scores.mean()
+    elif strategy == "topk":
+        k = min(topk, int(scores.numel()))
+        q = scores.topk(k).values.mean()
+    elif strategy == "threshold":
+        valid_scores = scores[scores >= confidence_threshold]
+        if valid_scores.numel() == 0:
+            return torch.tensor(0.0, device=device, dtype=torch.float32)
+        q = valid_scores.mean()
+    elif strategy == "topk_sum":
+        valid_scores = scores[scores >= confidence_threshold]
+        k = min(topk, int(valid_scores.numel()))
+        if k == 0:
+            return torch.tensor(0.0, device=device, dtype=torch.float32)
+        q = valid_scores.topk(k).values.sum() / float(topk)
+    else:
+        raise ValueError(
+            f"Invalid confidence strategy '{strategy}'. Supported strategies are: {list(VALID_CONFIDENCE_STRATEGIES)}"
+        )
+    return q.to(device=device, dtype=torch.float32)
 
 
 def compute_confidence_weights(
     predictions: Sequence[torch.Tensor],
     temperature: float = 0.2,
+    strategy: str = "mean",
+    topk: int = 10,
+    confidence_threshold: float = 0.25,
     *,
     return_quality: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Compute per-image V3 adaptive branch weights from mean branch detection confidences.
+    """Compute per-image V3 adaptive branch weights from branch detection confidences.
 
     Args:
         predictions (Sequence[torch.Tensor]): Per-branch [N_i, 6] tensors on the same image canvas.
         temperature (float): Positive softmax temperature (default: 0.2).
+        strategy (str): Quality estimation strategy ('mean', 'topk', 'threshold', or 'topk_sum').
+        topk (int): Positive integer top-K limit for 'topk' and 'topk_sum' strategies (default: 10).
+        confidence_threshold (float): Threshold in [0, 1] for 'threshold' and 'topk_sum' (default: 0.25).
         return_quality (bool): If True, return (weights, quality) tuple.
 
     Returns:
@@ -175,6 +304,9 @@ def compute_confidence_weights(
             optionally paired with raw branch quality scores [num_branches].
     """
     temp = _validate_temperature(temperature)
+    canon_strategy = canonicalize_confidence_strategy(strategy)
+    topk_i = validate_confidence_topk(topk)
+    thr_f = validate_confidence_threshold(confidence_threshold)
     if len(predictions) == 0:
         raise ValueError("predictions must contain at least one branch tensor")
 
@@ -185,9 +317,8 @@ def compute_confidence_weights(
         clean_p = sanitize_predictions(p, sort_desc=False)
         if clean_p.shape[0] > 0:
             all_empty = False
-            qualities.append(clean_p[:, 4].float().mean().to(device))
-        else:
-            qualities.append(torch.tensor(0.0, device=device, dtype=torch.float32))
+        q = _compute_branch_quality(clean_p[:, 4].float(), canon_strategy, topk_i, thr_f, device)
+        qualities.append(q)
 
     quality = torch.stack(qualities, dim=0)
     if all_empty:
@@ -397,11 +528,21 @@ def fuse_confidence_wbf(
     conf_type: str = "avg",
     max_det: int = 300,
     conf_thres: float | None = None,
+    strategy: str = "mean",
+    topk: int = 10,
+    confidence_threshold: float = 0.25,
     *,
     return_details: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """V3: Confidence-based Adaptive Weighted Boxes Fusion for a single image."""
-    weights, quality = compute_confidence_weights(predictions, temperature=temperature, return_quality=True)
+    weights, quality = compute_confidence_weights(
+        predictions,
+        temperature=temperature,
+        strategy=strategy,
+        topk=topk,
+        confidence_threshold=confidence_threshold,
+        return_quality=True,
+    )
     fused = fuse_wbf(
         predictions,
         height=height,
@@ -454,14 +595,21 @@ __all__ = [
     "BRANCH_ORDER",
     "FUSION_ALIASES",
     "FUSION_DESCRIPTIONS",
+    "VALID_CONFIDENCE_STRATEGIES",
     "VALID_FUSION_MODES",
     "WBF_CONF_TYPES",
+    "canonicalize_confidence_strategy",
     "canonicalize_fusion_mode",
+    "canonicalize_wbf_conf_type",
     "compute_confidence_weights",
     "compute_weights_from_quality",
     "fuse_confidence_wbf",
     "fuse_gating_wbf",
     "fuse_nms",
     "fuse_wbf",
+    "resolve_confidence_strategies",
+    "resolve_wbf_conf_types",
     "sanitize_predictions",
+    "validate_confidence_threshold",
+    "validate_confidence_topk",
 ]
