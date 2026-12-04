@@ -13,9 +13,13 @@ import torch
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.data.utils import check_det_dataset
 from ultralytics.defenses.detection_fusion import (
+    BRANCH_ORDER,
     VALID_CONFIDENCE_STRATEGIES,
+    VALID_ENSEMBLE_BRANCHES,
     WBF_CONF_TYPES,
     resolve_confidence_strategies,
+    resolve_ensemble_branches,
+    resolve_fusion_weights,
     resolve_wbf_conf_types,
     validate_confidence_threshold,
     validate_confidence_topk,
@@ -85,6 +89,16 @@ def parse_args(args=None):
 
     # Multi-Branch Fusion Settings (V1-V4)
     parser.add_argument(
+        "--ensemble_branches",
+        nargs="+",
+        default=list(BRANCH_ORDER),
+        help=(
+            "2-5 distinct branches from "
+            f"{list(VALID_ENSEMBLE_BRANCHES)} or 'all' for ensemble fusion "
+            "(default: none fgd stn)."
+        ),
+    )
+    parser.add_argument(
         "--fusion",
         nargs="+",
         default=["nms"],
@@ -95,11 +109,13 @@ def parse_args(args=None):
     )
     parser.add_argument(
         "--fusion_weights",
-        nargs=3,
+        nargs="+",
         type=float,
-        default=[1.0, 1.0, 1.0],
-        metavar=("W_NONE", "W_FGD", "W_STN"),
-        help="Fixed positive WBF weights for [Original YOLO, FGD+YOLO, STN+YOLO] (default: 1 1 1).",
+        default=None,
+        help=(
+            "Fixed positive WBF weights matching --ensemble_branches order "
+            "(default: equal weights 1.0 for each selected branch)."
+        ),
     )
     parser.add_argument(
         "--fusion_nms_iou",
@@ -225,6 +241,8 @@ def main(cli_args=None):
     args = parse_args(cli_args)
 
     eval_modes = resolve_eval_modes(args.modes)
+    ensemble_branches = resolve_ensemble_branches(args.ensemble_branches)
+    resolved_fusion_weights = resolve_fusion_weights(args.fusion_weights, len(ensemble_branches))
     fusion_modes = resolve_fusion_modes(args.fusion)
     sel_attacks = resolve_attacks(args.attacks)
     wbf_conf_types = resolve_wbf_conf_types(args.wbf_conf_type)
@@ -234,6 +252,12 @@ def main(cli_args=None):
 
     if not eval_modes and not fusion_modes:
         raise ValueError("Nothing to evaluate: both --modes and --fusion resolved to empty.")
+
+    if "gating_wbf" in fusion_modes and tuple(ensemble_branches) != BRANCH_ORDER:
+        raise ValueError(
+            "V4 gating_wbf currently requires ensemble_branches to be exactly: "
+            f"{' '.join(BRANCH_ORDER)}, got {' '.join(ensemble_branches)}."
+        )
 
     v3_temp = 0.2 if args.temperature is None else float(args.temperature)
     # Validate and expand fusion configurations up front before loading checkpoints or running attacks
@@ -247,8 +271,9 @@ def main(cli_args=None):
         gating_temperature=v3_temp,
     )
 
-    require_fgd = bool(fusion_modes) or any(m in {"fgd", "fgd_stn", "stn_fgd"} for m in eval_modes)
-    require_stn = bool(fusion_modes) or any(m in {"stn", "fgd_stn", "stn_fgd"} for m in eval_modes)
+    needed_modes = set(eval_modes) | (set(ensemble_branches) if fusion_modes else set())
+    require_fgd = any(m in {"fgd", "fgd_stn", "stn_fgd"} for m in needed_modes)
+    require_stn = any(m in {"stn", "fgd_stn", "stn_fgd"} for m in needed_modes)
 
     # Fail fast before loading dataset or running attacks if V4 gating checkpoint is missing
     if "gating_wbf" in fusion_modes:
@@ -368,7 +393,8 @@ def main(cli_args=None):
     validator.gating_network = gating_network
     validator.gating_meta = gating_meta
 
-    validator.fusion_weights = tuple(float(w) for w in args.fusion_weights)
+    validator.ensemble_branches = tuple(ensemble_branches)
+    validator.fusion_weights = resolved_fusion_weights
     validator.fusion_nms_iou = float(args.fusion_nms_iou)
     validator.fusion_wbf_iou = float(args.fusion_wbf_iou)
     validator.wbf_skip_box_thr = float(args.wbf_skip_box_thr)
@@ -388,6 +414,9 @@ def main(cli_args=None):
     if not same_surrogate and "yolo" in fingerprints and "attack" in fingerprints:
         same_surrogate = fingerprints["yolo"].get("sha256") == fingerprints["attack"].get("sha256")
 
+    active_ens_branches = ensemble_branches if fusion_modes else []
+    executed_branches = list(dict.fromkeys([*active_ens_branches, *eval_modes]))
+
     validator.run_config_metadata = {
         "weights": str(getattr(guidance_model, "pt_path", args.weights)),
         "fgd_weights": str(args.fgd_weights),
@@ -399,6 +428,9 @@ def main(cli_args=None):
         "image_list": str(args.image_list) if args.image_list else None,
         "classes": args.classes,
         "eval_modes": eval_modes,
+        "ensemble_branches": active_ens_branches,
+        "num_ensemble_branches": len(active_ens_branches),
+        "executed_branches": executed_branches,
         "fusion_modes": fusion_modes,
         "attacks": sel_attacks,
         "imgsz": imgsz,
@@ -450,6 +482,8 @@ def main(cli_args=None):
         confidence_strategies=confidence_strategies,
         confidence_topk=confidence_topk,
         confidence_threshold=confidence_threshold,
+        ensemble_branches=ensemble_branches,
+        fusion_weights=resolved_fusion_weights,
     )
 
 

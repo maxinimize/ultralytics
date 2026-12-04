@@ -2,24 +2,28 @@
 
 ## Overview
 
-The Multi-Branch Adaptive Adversarial Defense framework runs a single input image through three preprocessing branches sharing one frozen YOLO detector instance and weights:
+The Multi-Branch Adaptive Adversarial Defense framework runs a single input image through a configurable set of 2–5 preprocessing branches (`--ensemble_branches`, default: `none fgd stn`) sharing one frozen YOLO detector instance and weights:
 
-- Branch 1 (`none`): Original input image → YOLO → Boxes A
-- Branch 2 (`fgd`): FGD residual denoiser → YOLO → Boxes B
-- Branch 3 (`stn`): STN geometric rectification → YOLO → Boxes C → `FGDSTNPipeline.unwarp_predictions()` back onto the attacked image canvas
+| Branch (`--ensemble_branches`) | Baseline ID | Pipeline | Unwarped to Attacked Canvas |
+|---|---|---|---|
+| `none` | `E1` | Original input image → YOLO | Already on attacked canvas |
+| `fgd` | `E2` | FGD residual denoiser → YOLO | Already on attacked canvas |
+| `stn` | `E3` | STN geometric rectification → YOLO | `FGDSTNPipeline.unwarp_predictions()` |
+| `fgd_stn` | `E4` | FGD residual denoiser → STN rectification → YOLO | `FGDSTNPipeline.unwarp_predictions()` |
+| `stn_fgd` | `E5` | STN rectification → FGD residual denoiser → YOLO | `FGDSTNPipeline.unwarp_predictions()` |
 
-All three branches map their detections onto the exact same attacked input canvas (`[N, 6]` in `x1, y1, x2, y2, confidence, class_id`) before fusion.
+All selected branches map their detections onto the exact same attacked input canvas (`[N, 6]` in `x1, y1, x2, y2, confidence, class_id`) before fusion.
 
 ### Fusion Modes (V1–V4 / E6–E9)
 
-| Version | Output ID | CLI `--fusion` | Method | Training Required |
-|---|---|---|---|---|
-| V1 | `E6` | `nms` | Class-aware NMS (`torchvision.ops.batched_nms`) | No |
-| V2 | `E7` | `wbf` | Fixed-weight Weighted Boxes Fusion (`ensemble_boxes`) | No |
-| V3 | `E8` | `confidence_wbf` | Per-image confidence softmax adaptive WBF | No |
-| V4 | `E9` | `gating_wbf` | 30-dim feature MLP (`GatingNetwork`) + softmax adaptive WBF | Yes (`train_gating_run.py`) |
+| Version | Output ID | CLI `--fusion` | Method | Branch Support | Training Required |
+|---|---|---|---|---|---|
+| V1 | `E6` | `nms` | Class-aware NMS (`torchvision.ops.batched_nms`) | Any 2–5 branches | No |
+| V2 | `E7` | `wbf` | Fixed-weight Weighted Boxes Fusion (`ensemble_boxes`) | Any 2–5 branches | No |
+| V3 | `E8` | `confidence_wbf` | Per-image confidence softmax adaptive WBF | Any 2–5 branches | No |
+| V4 | `E9` | `gating_wbf` | 30-dim feature MLP (`GatingNetwork`) + softmax adaptive WBF | Fixed 3 branches (`none fgd stn`) | Yes (`train_gating_run.py`) |
 
-Existing `E1`–`E5` baselines (`none`, `fgd`, `stn`, `fgd_stn`, `stn_fgd`) remain unchanged. When evaluating both `E1`–`E5` and `V1`–`V4` (`MODES=all`), `E1`–`E3` reuse the shared three-branch predictions without redundant YOLO forward passes.
+Existing `E1`–`E5` baselines (`none`, `fgd`, `stn`, `fgd_stn`, `stn_fgd`) remain unchanged. `MODES` (`--modes`) and `ENSEMBLE_BRANCHES` (`--ensemble_branches`) are independent: `MODES` controls which standalone E1–E5 baselines are reported, while `ENSEMBLE_BRANCHES` controls which branches participate in ensemble fusion. Each batch executes the **union** of both sets once and reuses shared branch predictions without duplicate YOLO forward passes or STN unwarps (for example, `MODES=fusion_only ENSEMBLE_BRANCHES="fgd_stn stn_fgd"` runs 2 YOLO forwards/batch, while `MODES=all ENSEMBLE_BRANCHES="fgd_stn stn_fgd"` runs 5 YOLO forwards/batch and reuses `fgd_stn`/`stn_fgd` across E4/E5 and fusion).
 
 ## Dependencies
 
@@ -38,9 +42,11 @@ python -m pip install ensemble-boxes
 
 Reuses all model, dataset, and attack arguments from `val_fgd_stn_run.py`, plus:
 
-- `--modes`: E1–E5 baselines to include in `results.csv`/`results.json` (`fusion_only` / `none_only_fusion` by default, `all`, or any subset of `none fgd stn fgd_stn stn_fgd`). The three ensemble branches always execute whenever fusion is enabled.
+- `--modes`: E1–E5 standalone baselines to report in `results.csv`/`results.json` (`fusion_only` / `none_only_fusion` by default, `all`, or any subset of `none fgd stn fgd_stn stn_fgd`). Independent from `--ensemble_branches`.
+- `--ensemble_branches` (shell env `ENSEMBLE_BRANCHES`): 2–5 distinct branches from `none fgd stn fgd_stn stn_fgd`, or `all` (expands to all 5 branches in canonical order), preserving user-specified branch order (default: `none fgd stn`). Duplicate branches, unknown names, fewer than 2 branches, or mixing `all` with other tokens fail fast with an error.
+  - **V4 Compatibility**: `gating_wbf` (including `FUSION=all`) currently requires `--ensemble_branches` to be exactly `none fgd stn`. Selecting any other branch combination with `gating_wbf` fails fast before attack generation.
 - `--fusion`: `nms`, `wbf`, `confidence_wbf`, `gating_wbf`, `all`, or `none` (default: `nms`).
-- `--fusion_weights W_NONE W_FGD W_STN`: Positive fixed WBF weights in branch order `[Original, FGD, STN]` (default: `1 1 1`).
+- `--fusion_weights` (shell env `FUSION_WEIGHTS`): Positive fixed WBF weights matching `--ensemble_branches` in exact 1-to-1 order. When omitted (`FUSION_WEIGHTS=""` in shell scripts), equal weights `1.0` per selected branch are generated automatically (e.g., `1 1` for 2 branches, `1 1 1 1 1` for `all`). Explicit weights must match the selected branch count and be finite and strictly positive; they affect V2 (`wbf`) only and never alter V1 or V3.
 - `--fusion_nms_iou`: Class-aware NMS IoU threshold for V1 (default: `0.6`).
 - `--fusion_wbf_iou`: WBF IoU threshold for V2–V4 (default: `0.55`).
 - `--wbf_skip_box_thr`: Minimum score passed to WBF prefiltering (default: `0.001`).
@@ -72,11 +78,11 @@ All WBF modes (`wbf`, `confidence_wbf`, `gating_wbf`) delegate box clustering, c
 - `box_and_model_avg`: Hybrid box- and unique-model-weighted average.
 - `absent_model_aware_avg`: Weighted average accounting for branches that did not contribute a box to the cluster.
 
-Passing multiple values (e.g. `--wbf_conf_type avg max`) or `--wbf_conf_type all` evaluates all selected WBF variants in a single validation pass while sharing adversarial sample generation, 3-branch YOLO inference, STN unwarping, and V3/V4 branch weights.
+Passing multiple values (e.g. `--wbf_conf_type avg max`) or `--wbf_conf_type all` evaluates all selected WBF variants in a single validation pass while sharing adversarial sample generation, selected-branch YOLO inference, STN unwarping, and V3/V4 branch weights.
 
 ### V3 Confidence Weight Strategies (`--confidence_strategy`)
 
-The following four strategies are project-specific heuristic branch reliability estimators (distinct from WBF's `conf_type`) computed independently per image across branches in fixed order `("none", "fgd", "stn")`, then normalized via numerically stable Softmax `softmax((quality - max(quality)) / temperature)`:
+The following four strategies are project-specific heuristic branch reliability estimators (distinct from WBF's `conf_type`) computed independently per image across the selected `--ensemble_branches` in user-specified order, then normalized via numerically stable Softmax `softmax((quality - max(quality)) / temperature)`:
 
 1. `mean` (original V3 baseline): mean of all branch detection confidences `scores.mean()` (`0` if empty).
 2. `topk`: mean of the top `k = min(K, N)` highest-confidence detections (`0` if empty; ignores `--confidence_threshold`). Reduces dilution from numerous low-confidence candidate boxes.
@@ -133,6 +139,24 @@ bash val_ensemble_local.sh
 FUSION="nms wbf confidence_wbf" WBF_CONF_TYPE=all CONFIDENCE_STRATEGY=all \
 CONFIDENCE_TOPK=10 CONFIDENCE_THRESHOLD=0.25 TEMPERATURE=0.2 MODES=all \
 bash val_ensemble_local.sh
+
+# Configurable branch subsets (V1-V3) with auto equal weights or explicit weights
+# Two branches (auto equal weights 1 1, only 2 YOLO forwards/batch under MODES=fusion_only)
+ENSEMBLE_BRANCHES="fgd stn" FUSION="nms wbf confidence_wbf" bash val_ensemble_local.sh
+
+# Two composite branches with all 21 fusion configs (still 2 YOLO forwards/batch)
+ENSEMBLE_BRANCHES="fgd_stn stn_fgd" FUSION="nms wbf confidence_wbf" \
+WBF_CONF_TYPE=all CONFIDENCE_STRATEGY=all MODES=fusion_only \
+bash val_ensemble_local.sh
+
+# Three branches with explicit fixed weights (STN=1, FGD->STN=2, STN->FGD=2)
+ENSEMBLE_BRANCHES="stn fgd_stn stn_fgd" FUSION=wbf FUSION_WEIGHTS="1 2 2" \
+bash val_ensemble_local.sh
+
+# All five branches (E1-E5) with MODES=all (reuses all 5 forwards across E1-E5 and fusion)
+ENSEMBLE_BRANCHES=all MODES=all FUSION="nms wbf confidence_wbf" \
+WBF_CONF_TYPE=all CONFIDENCE_STRATEGY=all \
+bash val_ensemble_local.sh
 ```
 
 ### Training V4 Gating Network (Collect + Fit)
@@ -166,6 +190,9 @@ bash val_ensemble_local.sh
 
 ```bash
 FUSION="nms wbf confidence_wbf" sbatch val_ensemble_job.sh
+ENSEMBLE_BRANCHES="fgd_stn stn_fgd" FUSION="nms wbf confidence_wbf" \
+WBF_CONF_TYPE=all CONFIDENCE_STRATEGY=all MODES=fusion_only sbatch val_ensemble_job.sh
+ENSEMBLE_BRANCHES="stn fgd_stn stn_fgd" FUSION=wbf FUSION_WEIGHTS="1 2 2" sbatch val_ensemble_job.sh
 FUSION="nms wbf confidence_wbf" WBF_CONF_TYPE=all CONFIDENCE_STRATEGY=all \
 CONFIDENCE_TOPK=10 CONFIDENCE_THRESHOLD=0.25 TEMPERATURE=0.2 MODES=all SEED=42 \
 sbatch val_ensemble_job.sh
@@ -189,17 +216,18 @@ In `ultralytics/cfg/datasets/coco_train_traffic5k_test.yaml`, `val` points to `t
 
 Validation writes to `runs/val_ensemble/<name>/`:
 
-- `results.csv` / `results.json`: Per-configuration mAP50 and mAP50-95 per attack (`mode_id`, `mode`, `fusion_mode`, `fusion_config`, `wbf_conf_type`, `confidence_strategy`, `confidence_topk`, `confidence_threshold`, `temperature`), plus `robust_avg_mAP50` and `worst_case_mAP50` (computed only when all four attacks `pgd`, `bim`, `mim`, `worstk` are present; otherwise marked `incomplete`).
-- `branch_metrics.csv`: Standalone metrics for the three shared branches (`none`, `fgd`, `stn`).
-- `fusion_weights.csv` / `fusion_weights_summary.json`: Per-image quality scores and weights (`quality_*` left blank for V2 fixed WBF), with `fusion_weights_summary.json` aggregating mean/std/min/max/num_images by attack, fusion configuration, confidence strategy (never mixing strategies), and WBF confidence type.
+- `results.csv` / `results.json`: Per-configuration mAP50 and mAP50-95 per attack (`mode_id`, `mode`, `ensemble_branches`, `fusion_mode`, `fusion_config`, `wbf_conf_type`, `confidence_strategy`, `confidence_topk`, `confidence_threshold`, `temperature`), plus `robust_avg_mAP50` and `worst_case_mAP50` (computed only when all four attacks `pgd`, `bim`, `mim`, `worstk` are present; otherwise marked `incomplete`). `results.json` also records top-level `ensemble_branches`, `num_ensemble_branches`, `executed_branches`, and `fusion_weights`.
+- `branch_metrics.csv`: Standalone metrics for the selected `ensemble_branches`.
+- `fusion_weights.csv` / `fusion_weights_summary.json`: Per-image quality scores and weights across all five canonical branch columns (`quality_none`, `quality_fgd`, `quality_stn`, `quality_fgd_stn`, `quality_stn_fgd`, and `weight_*`, leaving non-participating branches and V2 `quality_*` blank). `fusion_weights_summary.json` dynamically aggregates mean/std/min/max/num_images over the actual participating `ensemble_branches` by attack, fusion configuration, confidence strategy (never mixing strategies), and WBF confidence type.
 - `attack_diagnostics.json`: `seen`, `generated`, `skipped_no_target`, `failed`, plus explicit surrogate protocol note.
-- `runtime_metrics.json`: CUDA-synchronized attack time (excluded from defense latency), per-branch preprocessing/YOLO time, per-strategy V3 weight computation time, per-configuration WBF fusion time, gating time, shared runtime, standalone estimated runtime per configuration, and peak GPU memory.
-- `config.json`: Selected modes, WBF conf types, confidence strategies, top-k, threshold, temperature, expanded fusion configuration list, total configuration count, and SHA-256 checkpoint fingerprints.
+- `runtime_metrics.json`: `ensemble_branches`, `num_ensemble_branches`, `executed_branches`, CUDA-synchronized attack time (excluded from defense latency), per-branch preprocessing/YOLO/unwarp/total time, extra baseline mode time (for `MODES` not in `ENSEMBLE_BRANCHES`), per-strategy V3 weight computation time, per-configuration WBF fusion time, gating time, shared runtime, standalone estimated runtime per configuration, and peak GPU memory.
+- `config.json`: Selected `eval_modes`, `ensemble_branches`, `num_ensemble_branches`, `executed_branches`, `fusion_weights`, WBF conf types, confidence strategies, top-k, threshold, temperature, expanded fusion configuration list, total configuration count, and SHA-256 checkpoint fingerprints.
 
 ### Evaluation Protocol Note & Limitations
 
 - When `--attack_weights` matches the evaluated YOLO detector (or is unset), attacks are generated against an undefended YOLO surrogate and transferred to the multi-branch defense system; this should not be described as a cross-architecture black-box attack or a full adaptive white-box attack against the ensemble.
-- Running all three branches sequentially trades ~3x detector forward latency (plus FGD/STN preprocessing and fusion overhead) for single-model memory footprint.
+- Running `N` selected branches sequentially trades `~N×` detector forward latency (plus FGD/STN preprocessing and fusion overhead) for single-model memory footprint.
+- V4 (`gating_wbf`) remains restricted to the original 3-branch feature schema (`none fgd stn`) and rejects other branch combinations.
 - Multi-configuration evaluation eliminates duplicate attack generation, YOLO inference, STN unwarping, and per-strategy weight calculation, but each additional WBF configuration still incurs per-image CPU fusion overhead via `ensemble_boxes.weighted_boxes_fusion`.
 
 ## References

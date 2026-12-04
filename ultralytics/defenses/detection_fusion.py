@@ -12,6 +12,8 @@ from torchvision.ops import batched_nms
 
 BRANCH_ORDER: tuple[str, ...] = ("none", "fgd", "stn")
 
+VALID_ENSEMBLE_BRANCHES: tuple[str, ...] = ("none", "fgd", "stn", "fgd_stn", "stn_fgd")
+
 VALID_FUSION_MODES: tuple[str, ...] = ("nms", "wbf", "confidence_wbf", "gating_wbf")
 
 FUSION_ALIASES: dict[str, str] = {
@@ -123,6 +125,94 @@ def validate_confidence_threshold(confidence_threshold: float) -> float:
     if not math.isfinite(thr) or not (0.0 <= thr <= 1.0):
         raise ValueError(f"confidence_threshold must be finite and in [0, 1], got {confidence_threshold}")
     return thr
+
+
+def resolve_ensemble_branches(branches: Sequence[str] | str | None = None) -> list[str]:
+    """Resolve ensemble branch selection into an ordered list of 2-5 unique branch names.
+
+    Args:
+        branches (Sequence[str] | str, optional): Selected branches from VALID_ENSEMBLE_BRANCHES,
+            or 'all' to expand all five branches. Defaults to ('none', 'fgd', 'stn').
+
+    Returns:
+        list[str]: Ordered list of 2-5 unique canonical branch names.
+
+    Raises:
+        ValueError: If branches is empty, contains invalid or duplicate names, mixes 'all'
+            with other tokens, or resolves to fewer than 2 branches.
+    """
+    if branches is None:
+        return list(BRANCH_ORDER)
+
+    if isinstance(branches, str):
+        items = [branches]
+    else:
+        items = list(branches)
+
+    if not items:
+        raise ValueError(
+            f"ensemble_branches cannot be empty. Supported branches: {list(VALID_ENSEMBLE_BRANCHES)} or 'all'"
+        )
+
+    tokens = [str(item).strip().lower().replace("-", "_") for item in items]
+    if any(tok == "all" for tok in tokens):
+        if len(tokens) > 1:
+            raise ValueError("'all' cannot be combined with other ensemble branches.")
+        return list(VALID_ENSEMBLE_BRANCHES)
+
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for raw_item, tok in zip(items, tokens):
+        if tok not in VALID_ENSEMBLE_BRANCHES:
+            raise ValueError(
+                f"Invalid ensemble branch '{raw_item}'. Supported branches: {list(VALID_ENSEMBLE_BRANCHES)} or 'all'"
+            )
+        if tok in seen:
+            raise ValueError(f"Duplicate ensemble branch '{tok}' is not allowed; specify each branch at most once.")
+        seen.add(tok)
+        resolved.append(tok)
+
+    if len(resolved) < 2:
+        raise ValueError(f"Ensemble fusion requires at least 2 distinct branches, got {resolved}.")
+    return resolved
+
+
+def resolve_fusion_weights(
+    weights: Sequence[float] | None,
+    num_branches: int,
+) -> tuple[float, ...]:
+    """Resolve and validate fixed WBF branch weights, defaulting to equal weights when omitted.
+
+    Args:
+        weights (Sequence[float], optional): Explicit strictly positive branch weights, or None
+            to auto-generate equal weights 1.0 for each selected branch.
+        num_branches (int): Number of selected ensemble branches (must be >= 2).
+
+    Returns:
+        tuple[float, ...]: Validated finite strictly positive weights of length num_branches.
+    """
+    if isinstance(num_branches, bool) or int(num_branches) < 2:
+        raise ValueError(f"num_branches must be an integer >= 2, got {num_branches!r}")
+    n = int(num_branches)
+    if weights is None:
+        return tuple(1.0 for _ in range(n))
+    if isinstance(weights, (str, bytes)):
+        raise TypeError(f"fusion_weights must be a sequence of numbers, got {type(weights).__name__}")
+
+    w_seq = list(weights)
+    if len(w_seq) != n:
+        raise ValueError(
+            f"fusion_weights length ({len(w_seq)}) must match number of ensemble_branches ({n}): got {w_seq}"
+        )
+    out: list[float] = []
+    for w in w_seq:
+        if isinstance(w, bool):
+            raise TypeError(f"fusion_weights must contain numeric values, got bool ({w!r})")
+        wf = float(w)
+        if not math.isfinite(wf) or wf <= 0.0:
+            raise ValueError(f"All fusion_weights must be finite and strictly positive, got {w_seq}")
+        out.append(wf)
+    return tuple(out)
 
 
 def canonicalize_fusion_mode(mode: str) -> str:
@@ -391,7 +481,7 @@ def fuse_wbf(
     predictions: Sequence[torch.Tensor],
     height: int,
     width: int,
-    weights: Sequence[float] = (1.0, 1.0, 1.0),
+    weights: Sequence[float] | None = None,
     iou_thr: float = 0.55,
     skip_box_thr: float = 0.001,
     conf_type: str = "avg",
@@ -405,7 +495,8 @@ def fuse_wbf(
             [x1, y1, x2, y2, confidence, class_id] in pixel coordinates of the unified canvas.
         height (int): Unified image canvas height in pixels.
         width (int): Unified image canvas width in pixels.
-        weights (Sequence[float]): Strictly positive branch weights (default: (1.0, 1.0, 1.0)).
+        weights (Sequence[float], optional): Strictly positive branch weights matching predictions
+            length (default: equal weights 1.0 per branch).
         iou_thr (float): WBF IoU threshold in [0, 1] (default: 0.55).
         skip_box_thr (float): Minimum input score for WBF prefiltering (default: 0.001).
         conf_type (str): Official WBF confidence aggregation mode:
@@ -427,7 +518,11 @@ def fuse_wbf(
     if conf_type not in WBF_CONF_TYPES:
         raise ValueError(f"Invalid WBF conf_type '{conf_type}'. Supported: {list(WBF_CONF_TYPES)}")
 
-    w_list = _validate_positive_weights(weights, expected_len=len(predictions))
+    w_list = (
+        [1.0] * len(predictions)
+        if weights is None
+        else _validate_positive_weights(weights, expected_len=len(predictions))
+    )
 
     try:
         from ensemble_boxes import weighted_boxes_fusion
@@ -596,6 +691,7 @@ __all__ = [
     "FUSION_ALIASES",
     "FUSION_DESCRIPTIONS",
     "VALID_CONFIDENCE_STRATEGIES",
+    "VALID_ENSEMBLE_BRANCHES",
     "VALID_FUSION_MODES",
     "WBF_CONF_TYPES",
     "canonicalize_confidence_strategy",
@@ -608,6 +704,8 @@ __all__ = [
     "fuse_nms",
     "fuse_wbf",
     "resolve_confidence_strategies",
+    "resolve_ensemble_branches",
+    "resolve_fusion_weights",
     "resolve_wbf_conf_types",
     "sanitize_predictions",
     "validate_confidence_threshold",

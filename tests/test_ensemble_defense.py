@@ -17,6 +17,7 @@ import ultralytics.models.yolo.detect.val_ensemble as val_ensemble_mod
 from ultralytics.defenses.detection_fusion import (
     BRANCH_ORDER,
     VALID_CONFIDENCE_STRATEGIES,
+    VALID_ENSEMBLE_BRANCHES,
     WBF_CONF_TYPES,
     compute_confidence_weights,
     compute_weights_from_quality,
@@ -24,6 +25,8 @@ from ultralytics.defenses.detection_fusion import (
     fuse_nms,
     fuse_wbf,
     resolve_confidence_strategies,
+    resolve_ensemble_branches,
+    resolve_fusion_weights,
     resolve_wbf_conf_types,
 )
 from ultralytics.defenses.fgd_stn_pipeline import FGDSTNPipeline
@@ -1024,3 +1027,467 @@ def test_multi_config_reuse_and_regression_alignment(tmp_path, monkeypatch):
     )
     assert gating_calls == 1
     assert res_v4["modes"] == ["gating_wbf_avg", "gating_wbf_max"]
+
+
+# ---------------------------------------------------------------------------
+# H. Configurable Ensemble Branch Selection Tests (Sections 11.A - 11.E)
+# ---------------------------------------------------------------------------
+
+
+def test_ensemble_branch_selection_cli_and_validation():
+    """Verify branch selection defaults, 2-5 subsets, 'all', order preservation, and strict rejections."""
+    # Default 3 branches and auto fusion_weights=None
+    default_args = val_ensemble_parse_args([])
+    assert default_args.ensemble_branches == ["none", "fgd", "stn"]
+    assert default_args.fusion_weights is None
+    assert resolve_ensemble_branches() == ["none", "fgd", "stn"]
+    assert resolve_ensemble_branches(None) == ["none", "fgd", "stn"]
+
+    # 2, 3, 4, 5 branches and order preservation
+    assert resolve_ensemble_branches(["fgd", "stn"]) == ["fgd", "stn"]
+    assert resolve_ensemble_branches(["fgd_stn", "stn_fgd"]) == ["fgd_stn", "stn_fgd"]
+    assert resolve_ensemble_branches(["stn", "fgd_stn", "stn_fgd"]) == ["stn", "fgd_stn", "stn_fgd"]
+    assert resolve_ensemble_branches(["stn_fgd", "fgd_stn", "fgd", "none"]) == ["stn_fgd", "fgd_stn", "fgd", "none"]
+    assert resolve_ensemble_branches(["none", "fgd", "stn", "fgd_stn", "stn_fgd"]) == list(VALID_ENSEMBLE_BRANCHES)
+
+    # 'all' expansion
+    assert resolve_ensemble_branches("all") == list(VALID_ENSEMBLE_BRANCHES)
+    assert resolve_ensemble_branches(["all"]) == list(VALID_ENSEMBLE_BRANCHES)
+
+    # CLI parsing for custom branches and explicit weights
+    parsed = val_ensemble_parse_args(["--ensemble_branches", "fgd_stn", "stn_fgd", "--fusion_weights", "1", "2"])
+    assert parsed.ensemble_branches == ["fgd_stn", "stn_fgd"]
+    assert parsed.fusion_weights == [1.0, 2.0]
+
+    # Reject invalid, duplicate, <2 branches, empty, and mixing 'all'
+    for bad in (
+        ["invalid_branch", "fgd"],
+        ["fgd", "fgd"],
+        ["none", "fgd", "none"],
+        ["fgd"],
+        "fgd",
+        [],
+        "",
+        ["all", "fgd"],
+        ["stn", "all"],
+        ["all", "all"],
+    ):
+        with pytest.raises(ValueError):
+            resolve_ensemble_branches(bad)
+
+    # Fail fast from CLI entrypoint without silent fallback
+    with pytest.raises(ValueError, match="Invalid ensemble branch"):
+        val_ensemble_main(["--ensemble_branches", "bogus", "fgd"])
+    with pytest.raises(ValueError, match="Duplicate ensemble branch"):
+        val_ensemble_main(["--ensemble_branches", "fgd", "fgd"])
+    with pytest.raises(ValueError, match="at least 2"):
+        val_ensemble_main(["--ensemble_branches", "fgd"])
+    with pytest.raises(ValueError, match="cannot be combined"):
+        val_ensemble_main(["--ensemble_branches", "all", "fgd"])
+
+
+def test_dynamic_branch_fusion_2_to_5_branches_and_weights():
+    """Verify V1, V2, V3 support 2-5 branches, equal weight auto-generation, weight order, and no leakage."""
+    for n in (2, 3, 4, 5):
+        assert resolve_fusion_weights(None, n) == tuple(1.0 for _ in range(n))
+
+        # Build distinct branch predictions for n branches
+        preds = [torch.tensor([_make_box(100 + i * 2, 100, 200 + i * 2, 200, 0.9 - i * 0.1, 2)]) for i in range(n)]
+
+        # V1 NMS
+        out_nms = fuse_nms(preds, iou_thr=0.6)
+        assert out_nms.shape == (1, 6)
+        assert out_nms[0, 4].item() == pytest.approx(0.9, abs=1e-5)
+
+        # V2 Fixed WBF with default equal weights (weights=None)
+        for ct in WBF_CONF_TYPES:
+            out_wbf = fuse_wbf(preds, height=640, width=640, weights=None, conf_type=ct)
+            assert out_wbf.shape == (1, 6)
+            assert torch.isfinite(out_wbf).all()
+
+        # V3 Confidence WBF across all 4 strategies
+        for strat in VALID_CONFIDENCE_STRATEGIES:
+            fused, qual, wts = fuse_confidence_wbf(
+                preds,
+                height=640,
+                width=640,
+                temperature=0.2,
+                strategy=strat,
+                topk=4,
+                confidence_threshold=0.25,
+                return_details=True,
+            )
+            assert fused.shape == (1, 6)
+            assert qual.shape == (n,)
+            assert wts.shape == (n,)
+            assert torch.isfinite(wts).all() and (wts > 0).all()
+            assert wts.sum().item() == pytest.approx(1.0, abs=1e-5)
+
+        # All branches empty -> uniform 1/n weights
+        empties = [torch.zeros((0, 6), dtype=torch.float32) for _ in range(n)]
+        fused_e, qual_e, wts_e = fuse_confidence_wbf(empties, height=640, width=640, return_details=True)
+        assert fused_e.shape == (0, 6)
+        assert torch.equal(qual_e, torch.zeros(n))
+        assert torch.allclose(wts_e, torch.full((n,), 1.0 / n), atol=1e-6)
+
+    # Fixed weight order corresponds 1-to-1 with branch order for 2 branches
+    b_a = torch.tensor([_make_box(100, 100, 200, 200, 0.90, 2)], dtype=torch.float32)
+    b_b = torch.tensor([_make_box(130, 100, 230, 200, 0.90, 2)], dtype=torch.float32)
+    fused_heavy_a = fuse_wbf([b_a, b_b], height=640, width=640, weights=(9.0, 1.0))
+    fused_heavy_b = fuse_wbf([b_a, b_b], height=640, width=640, weights=(1.0, 9.0))
+    assert fused_heavy_a[0, 0].item() < 110.0
+    assert fused_heavy_b[0, 0].item() > 120.0
+
+    # Weight count mismatch or non-positive weights fail fast
+    with pytest.raises(ValueError, match="length"):
+        resolve_fusion_weights([1.0, 2.0], 3)
+    with pytest.raises(ValueError, match="length"):
+        resolve_fusion_weights([1.0, 2.0, 3.0], 2)
+    with pytest.raises(ValueError, match="strictly positive"):
+        resolve_fusion_weights([1.0, 0.0], 2)
+    with pytest.raises(ValueError, match="strictly positive"):
+        resolve_fusion_weights([1.0, -1.0], 2)
+    with pytest.raises(ValueError, match="length"):
+        val_ensemble_main(["--ensemble_branches", "fgd_stn", "stn_fgd", "--fusion_weights", "1", "1", "1"])
+
+
+def test_configurable_branches_reuse_isolation_and_exports(tmp_path, monkeypatch):
+    """Verify forward counts, attack reuse, no branch contamination, V1/V3 weight invariance, and exports."""
+    det = _CountingTinyDetector().eval()
+    denoiser = ResidualDenoiser().eval()
+    stn = SpatialTransformer(max_degrees=30.0, max_translate=0.1).eval()
+    pipeline = FGDSTNPipeline(denoiser=denoiser, stn=stn, freeze_modules=True)
+    dl = _make_tiny_dataloader()
+
+    atk_calls = 0
+    orig_prepare = EnsembleDefenseValidator._prepare_attacked_batch
+
+    def _counting_prepare(self_v, *args, **kwargs):
+        nonlocal atk_calls
+        atk_calls += 1
+        return orig_prepare(self_v, *args, **kwargs)
+
+    monkeypatch.setattr(EnsembleDefenseValidator, "_prepare_attacked_batch", _counting_prepare)
+
+    # 1. MODES=fusion_only + ENSEMBLE_BRANCHES="fgd_stn stn_fgd" + 21 configs -> strictly 2 YOLO forwards
+    det.forward_calls = 0
+    atk_calls = 0
+    v_two = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "two_21", args={"imgsz": 64, "classes": [2]})
+    v_two.device = torch.device("cpu")
+    v_two.guidance_model = det
+    v_two.pipeline = pipeline
+    res_two = v_two.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["fgd_stn", "stn_fgd"],
+        fusion=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+        confidence_topk=4,
+        confidence_threshold=0.25,
+        attacks=["clean"],
+        seed=42,
+    )
+    assert det.forward_calls == 2
+    assert atk_calls == 1
+    assert res_two["ensemble_branches"] == ["fgd_stn", "stn_fgd"]
+    assert res_two["num_ensemble_branches"] == 2
+    assert res_two["fusion_weights"] == [1.0, 1.0]
+    assert len(res_two["modes"]) == 21
+    assert set(res_two["branch_results"]["clean"].keys()) == {"fgd_stn", "stn_fgd"}
+
+    # Verify config.json, results.json, results.csv, branch_metrics.csv, fusion_weights.csv, summary, runtime_metrics
+    cfg_json = json.loads((tmp_path / "two_21" / "config.json").read_text(encoding="utf-8"))
+    assert cfg_json["ensemble_branches"] == ["fgd_stn", "stn_fgd"]
+    assert cfg_json["num_ensemble_branches"] == 2
+    assert cfg_json["fusion_weights"] == [1.0, 1.0]
+    assert cfg_json["executed_branches"] == ["fgd_stn", "stn_fgd"]
+
+    with open(tmp_path / "two_21" / "results.csv", newline="", encoding="utf-8") as f:
+        csv_rows = list(csv.DictReader(f))
+    assert len(csv_rows) == 21
+    assert all(r["ensemble_branches"] == "fgd_stn stn_fgd" for r in csv_rows)
+
+    with open(tmp_path / "two_21" / "branch_metrics.csv", newline="", encoding="utf-8") as f:
+        br_rows = list(csv.DictReader(f))
+    assert [r["mode"] for r in br_rows] == ["fgd_stn", "stn_fgd"]
+
+    with open(tmp_path / "two_21" / "fusion_weights.csv", newline="", encoding="utf-8") as f:
+        fw_rows = list(csv.DictReader(f))
+    assert len(fw_rows) == 40
+    for r in fw_rows:
+        # Participating branches populated; non-participating branches empty
+        assert r["weight_fgd_stn"] != "" and r["weight_stn_fgd"] != ""
+        assert r["weight_none"] == "" and r["weight_fgd"] == "" and r["weight_stn"] == ""
+        assert r["quality_none"] == "" and r["quality_fgd"] == "" and r["quality_stn"] == ""
+
+    fw_summary = json.loads((tmp_path / "two_21" / "fusion_weights_summary.json").read_text(encoding="utf-8"))
+    assert fw_summary["ensemble_branches"] == ["fgd_stn", "stn_fgd"]
+    for strat_entry in fw_summary["by_confidence_strategy"].values():
+        assert set(strat_entry["weights"].keys()) == {"fgd_stn", "stn_fgd"}
+        assert set(strat_entry["qualities"].keys()) == {"fgd_stn", "stn_fgd"}
+
+    rt_two = json.loads((tmp_path / "two_21" / "runtime_metrics.json").read_text(encoding="utf-8"))
+    assert rt_two["ensemble_branches"] == ["fgd_stn", "stn_fgd"]
+    assert rt_two["num_ensemble_branches"] == 2
+    assert set(rt_two["per_branch_yolo_inference_time_sec"].keys()) == {"fgd_stn", "stn_fgd"}
+
+    # 2. MODES=fusion_only + ENSEMBLE_BRANCHES="stn fgd_stn stn_fgd" -> strictly 3 YOLO forwards
+    det.forward_calls = 0
+    atk_calls = 0
+    v_three = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "three", args={"imgsz": 64, "classes": [2]})
+    v_three.device = torch.device("cpu")
+    v_three.guidance_model = det
+    v_three.pipeline = pipeline
+    res_three = v_three.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["stn", "fgd_stn", "stn_fgd"],
+        fusion=["nms", "wbf", "confidence_wbf"],
+        attacks=["clean"],
+        seed=42,
+    )
+    assert det.forward_calls == 3
+    assert atk_calls == 1
+    assert res_three["ensemble_branches"] == ["stn", "fgd_stn", "stn_fgd"]
+
+    # 3. MODES=all + ENSEMBLE_BRANCHES="fgd_stn stn_fgd" -> strictly 5 YOLO forwards (reuses E4 & E5!)
+    det.forward_calls = 0
+    atk_calls = 0
+    v_all = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "all_two", args={"imgsz": 64, "classes": [2]})
+    v_all.device = torch.device("cpu")
+    v_all.guidance_model = det
+    v_all.pipeline = pipeline
+    res_all = v_all.evaluate_all(
+        modes="all",
+        ensemble_branches=["fgd_stn", "stn_fgd"],
+        fusion=["nms", "wbf", "confidence_wbf"],
+        attacks=["clean"],
+        seed=42,
+    )
+    assert det.forward_calls == 5
+    assert atk_calls == 1
+    assert res_all["executed_branches"] == ["fgd_stn", "stn_fgd", "none", "fgd", "stn"]
+    rt_all = json.loads((tmp_path / "all_two" / "runtime_metrics.json").read_text(encoding="utf-8"))
+    assert set(rt_all["extra_mode_time_sec"].keys()) == {"none", "fgd", "stn"}
+
+    # 4. Fixed fusion_weights must not alter V1 NMS or V3 Confidence WBF
+    v_w = EnsembleDefenseValidator(dataloader=dl, save_dir=tmp_path / "w_invar", args={"imgsz": 64, "classes": [2]})
+    v_w.device = torch.device("cpu")
+    v_w.guidance_model = det
+    v_w.pipeline = pipeline
+    res_w = v_w.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["fgd_stn", "stn_fgd"],
+        fusion=["nms", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+        confidence_topk=4,
+        fusion_weights=[1.0, 9.0],
+        attacks=["clean"],
+        seed=42,
+    )
+    for cfg_key in res_w["modes"]:
+        assert res_w["raw_results"]["clean"][cfg_key]["mAP50"] == pytest.approx(
+            res_two["raw_results"]["clean"][cfg_key]["mAP50"], abs=1e-7
+        )
+
+    # 5. Branch isolation: predictions from excluded 'none' branch must never leak into fusion
+    class _PoisonNoneDetector(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = nn.Parameter(torch.zeros(1))
+            self.stride = torch.tensor([32.0])
+            self.nc = 80
+            self.names = {i: f"cls_{i}" for i in range(80)}
+
+        def forward(self, x: torch.Tensor, augment: bool = False):
+            # When input is exact 0.5 (raw 'none' image), emit wrong class 0; for denoised/STN images emit class 2
+            b = x.shape[0]
+            out = torch.zeros((b, 84, 2), device=x.device, dtype=torch.float32)
+            is_raw = (x - 0.5).abs().max(dim=1).values.max(dim=1).values.max(dim=1).values < 1e-6
+            for i in range(b):
+                out[i, 0, 0] = 32.0
+                out[i, 1, 0] = 32.0
+                out[i, 2, 0] = 24.0
+                out[i, 3, 0] = 24.0
+                cls_idx = 0 if is_raw[i] else 2
+                out[i, 4 + cls_idx, 0] = 0.95
+            return out
+
+    poison_det = _PoisonNoneDetector().eval()
+    dl_half = [
+        {
+            "img": torch.full((1, 3, 64, 64), 128, dtype=torch.uint8),
+            "batch_idx": torch.tensor([0], dtype=torch.long),
+            "cls": torch.tensor([[2.0]], dtype=torch.float32),
+            "bboxes": torch.tensor([[0.5, 0.5, 0.375, 0.375]], dtype=torch.float32),
+            "im_file": ["half.jpg"],
+        }
+    ]
+    v_iso = EnsembleDefenseValidator(
+        dataloader=dl_half, save_dir=tmp_path / "iso", args={"imgsz": 64, "classes": [0, 2]}
+    )
+    v_iso.device = torch.device("cpu")
+    v_iso.guidance_model = poison_det
+    v_iso.pipeline = pipeline
+    v_iso.save_branch_preds = True
+    v_iso.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["fgd", "stn"],
+        fusion=["nms", "wbf"],
+        attacks=["clean"],
+        seed=42,
+    )
+    saved_recs = torch.load(tmp_path / "iso" / "branch_preds.pt", weights_only=False)
+    assert set(saved_recs[0]["branches"].keys()) == {"fgd", "stn"}
+    assert "none" not in saved_recs[0]["branches"]
+
+
+def test_geometry_stn_unwarp_once_for_e3_e4_e5_and_v4_compatibility(tmp_path, monkeypatch):
+    """Verify E3/E4/E5 unwarp once into attacked canvas before fusion, and V4 rejects non-default branches."""
+    h, w = 64, 64
+    denoiser = ResidualDenoiser().eval()
+    stn = SpatialTransformer(max_degrees=30.0, max_translate=0.25).eval()
+    # Set deterministic non-identity translation in STN localization head (no rotation, tx != 0, ty != 0)
+    with torch.no_grad():
+        stn.localization.fc2.weight.zero_()
+        stn.localization.fc2.bias.copy_(torch.tensor([0.0, 0.5, -0.5]))
+
+    pipeline = FGDSTNPipeline(denoiser=denoiser, stn=stn, freeze_modules=True)
+
+    class _FixedRectBoxDetector(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dummy = nn.Parameter(torch.zeros(1))
+            self.stride = torch.tensor([32.0])
+            self.nc = 80
+            self.names = {i: f"cls_{i}" for i in range(80)}
+
+        def forward(self, x: torch.Tensor, augment: bool = False):
+            # Predict box at (24, 24, 40, 40) in rectified coordinates
+            b = x.shape[0]
+            out = torch.zeros((b, 84, 2), device=x.device, dtype=torch.float32)
+            out[:, 0, 0] = 32.0
+            out[:, 1, 0] = 32.0
+            out[:, 2, 0] = 16.0
+            out[:, 3, 0] = 16.0
+            out[:, 4 + 2, 0] = 0.90
+            return out
+
+    det = _FixedRectBoxDetector().eval()
+    img_in = torch.full((1, 3, h, w), 128, dtype=torch.uint8)
+    # Compute expected unwarped center once from STN forward matrix
+    with torch.no_grad():
+        _, m_stn = pipeline.forward(img_in.float() / 255.0, mode="stn")
+        rect_box = torch.tensor([[24.0, 24.0, 40.0, 40.0, 0.90, 2.0]], dtype=torch.float32)
+        expected_unwarped = pipeline.unwarp_predictions([rect_box], m_stn, height=h, width=w, clip=True)[0]
+    exp_cx = float((expected_unwarped[0, 0] + expected_unwarped[0, 2]) * 0.5)
+    exp_cy = float((expected_unwarped[0, 1] + expected_unwarped[0, 3]) * 0.5)
+    assert abs(exp_cx - 32.0) > 2.0 and abs(exp_cy - 32.0) > 2.0  # Non-trivial shift
+
+    # Place GT at the expected unwarped position on the attacked canvas so exact alignment yields mAP50 = 1.0
+    dl_geom = [
+        {
+            "img": img_in,
+            "batch_idx": torch.tensor([0], dtype=torch.long),
+            "cls": torch.tensor([[2.0]], dtype=torch.float32),
+            "bboxes": torch.tensor([[exp_cx / w, exp_cy / h, 16.0 / w, 16.0 / h]], dtype=torch.float32),
+            "im_file": ["geom.jpg"],
+        }
+    ]
+
+    unwarp_calls = 0
+    orig_unwarp = pipeline.unwarp_predictions
+
+    def _counting_unwarp(*args, **kwargs):
+        nonlocal unwarp_calls
+        unwarp_calls += 1
+        return orig_unwarp(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "unwarp_predictions", _counting_unwarp)
+
+    v_geom = EnsembleDefenseValidator(
+        dataloader=dl_geom, save_dir=tmp_path / "geom", args={"imgsz": 64, "classes": [2]}
+    )
+    v_geom.device = torch.device("cpu")
+    v_geom.guidance_model = det
+    v_geom.pipeline = pipeline
+    res_geom = v_geom.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["stn", "fgd_stn", "stn_fgd"],
+        fusion=["nms", "wbf", "confidence_wbf"],
+        wbf_conf_types="all",
+        confidence_strategies="all",
+        attacks=["clean"],
+        seed=42,
+    )
+    # Exactly 1 unwarp per STN-containing branch (E3, E4, E5) = 3 total across all 21 configs
+    assert unwarp_calls == 3
+    for m_key in res_geom["modes"]:
+        assert res_geom["raw_results"]["clean"][m_key]["mAP50"] == pytest.approx(0.995, abs=1e-4)
+        assert res_geom["raw_results"]["clean"][m_key]["mAP50-95"] == pytest.approx(0.995, abs=1e-4)
+
+    # V4 compatibility: gating_wbf rejects any non-default ensemble_branches before loading/attacks
+    gating_model = GatingNetwork(input_dim=GATING_INPUT_DIM).eval()
+    for bad_v4_branches in (["fgd", "stn"], ["fgd_stn", "stn_fgd"], ["stn", "fgd", "none"], "all"):
+        with pytest.raises(ValueError, match="gating_wbf"):
+            val_ensemble_main(
+                [
+                    "--ensemble_branches",
+                    *(bad_v4_branches if isinstance(bad_v4_branches, list) else [bad_v4_branches]),
+                    "--fusion",
+                    "gating_wbf",
+                ]
+            )
+
+        v_bad = EnsembleDefenseValidator(
+            dataloader=dl_geom, save_dir=tmp_path / "v4_bad", args={"imgsz": 64, "classes": [2]}
+        )
+        v_bad.device = torch.device("cpu")
+        v_bad.guidance_model = det
+        v_bad.pipeline = pipeline
+        v_bad.gating_network = gating_model
+        v_bad.gating_meta = {"feature_mean": torch.zeros(GATING_INPUT_DIM), "feature_std": torch.ones(GATING_INPUT_DIM)}
+        with pytest.raises(ValueError, match="gating_wbf"):
+            v_bad.evaluate_all(ensemble_branches=bad_v4_branches, fusion="gating_wbf", attacks=["clean"])
+        with pytest.raises(ValueError, match="gating_wbf"):
+            v_bad.evaluate_all(ensemble_branches=bad_v4_branches, fusion="all", attacks=["clean"])
+
+    # V4 with default none fgd stn still succeeds
+    v_ok = EnsembleDefenseValidator(dataloader=dl_geom, save_dir=tmp_path / "v4_ok", args={"imgsz": 64, "classes": [2]})
+    v_ok.device = torch.device("cpu")
+    v_ok.guidance_model = det
+    v_ok.pipeline = pipeline
+    v_ok.gating_network = gating_model
+    v_ok.gating_meta = {"feature_mean": torch.zeros(GATING_INPUT_DIM), "feature_std": torch.ones(GATING_INPUT_DIM)}
+    res_v4_ok = v_ok.evaluate_all(
+        modes="fusion_only",
+        ensemble_branches=["none", "fgd", "stn"],
+        fusion="gating_wbf",
+        attacks=["clean"],
+        seed=42,
+    )
+    assert res_v4_ok["modes"] == ["gating_wbf"]
+    assert res_v4_ok["ensemble_branches"] == ["none", "fgd", "stn"]
+
+    # Default none fgd stn regression: explicit ["none", "fgd", "stn"] == default None
+    v_def = EnsembleDefenseValidator(dataloader=dl_geom, save_dir=tmp_path / "def", args={"imgsz": 64, "classes": [2]})
+    v_def.device = torch.device("cpu")
+    v_def.guidance_model = det
+    v_def.pipeline = pipeline
+    res_def = v_def.evaluate_all(modes="all", fusion=["nms", "wbf", "confidence_wbf"], attacks=["clean"], seed=42)
+
+    v_exp = EnsembleDefenseValidator(dataloader=dl_geom, save_dir=tmp_path / "exp", args={"imgsz": 64, "classes": [2]})
+    v_exp.device = torch.device("cpu")
+    v_exp.guidance_model = det
+    v_exp.pipeline = pipeline
+    res_exp = v_exp.evaluate_all(
+        modes="all",
+        ensemble_branches=["none", "fgd", "stn"],
+        fusion=["nms", "wbf", "confidence_wbf"],
+        attacks=["clean"],
+        seed=42,
+    )
+    for m_key in res_def["modes"]:
+        assert res_def["raw_results"]["clean"][m_key]["mAP50"] == pytest.approx(
+            res_exp["raw_results"]["clean"][m_key]["mAP50"], abs=1e-7
+        )

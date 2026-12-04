@@ -24,8 +24,11 @@ CLASSES="${CLASSES:-0 1 2 3 5 6 7 9 11 12}"
 
 # Modes & Fusion settings
 MODES="${MODES:-fusion_only}"
+# Ensemble branch selection
+# Supported: none, fgd, stn, fgd_stn, stn_fgd, all
+ENSEMBLE_BRANCHES="${ENSEMBLE_BRANCHES:-none fgd stn}"
 FUSION="${FUSION:-nms}"
-FUSION_WEIGHTS="${FUSION_WEIGHTS:-1 1 1}"
+FUSION_WEIGHTS="${FUSION_WEIGHTS:-}"
 FUSION_NMS_IOU="${FUSION_NMS_IOU:-0.6}"
 FUSION_WBF_IOU="${FUSION_WBF_IOU:-0.55}"
 WBF_SKIP_BOX_THR="${WBF_SKIP_BOX_THR:-0.001}"
@@ -79,7 +82,7 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 
 echo "=== SHARCNET Multi-Branch Adaptive Adversarial Defense Validation: $NAME ==="
 echo "Model: $MODEL | FGD: $FGD_WEIGHTS | STN: $STN_WEIGHTS"
-echo "Fusion: $FUSION | Modes: $MODES | Attacks: $ATTACKS"
+echo "Fusion: $FUSION | Branches: $ENSEMBLE_BRANCHES | Modes: $MODES | Attacks: $ATTACKS"
 echo "WBF Conf Types: $WBF_CONF_TYPE | Confidence Strategy: $CONFIDENCE_STRATEGY (topk=$CONFIDENCE_TOPK, thr=$CONFIDENCE_THRESHOLD)"
 echo "Log file: $LOG_FILE | Start: $(date)"
 
@@ -129,8 +132,8 @@ fi
 
 read -r -a CLASS_ARR <<< "$CLASSES"
 read -r -a MODE_ARR <<< "$MODES"
+read -r -a ENSEMBLE_BRANCHES_ARR <<< "$ENSEMBLE_BRANCHES"
 read -r -a FUSION_ARR <<< "$FUSION"
-read -r -a FUSION_W_ARR <<< "$FUSION_WEIGHTS"
 read -r -a WBF_CONF_TYPE_ARR <<< "$WBF_CONF_TYPE"
 read -r -a CONFIDENCE_STRATEGY_ARR <<< "$CONFIDENCE_STRATEGY"
 read -r -a ATTACK_ARR <<< "$ATTACKS"
@@ -144,7 +147,6 @@ VAL_ARGS=(
   --classes "${CLASS_ARR[@]}"
   --modes "${MODE_ARR[@]}"
   --fusion "${FUSION_ARR[@]}"
-  --fusion_weights "${FUSION_W_ARR[@]}"
   --fusion_nms_iou "$FUSION_NMS_IOU"
   --fusion_wbf_iou "$FUSION_WBF_IOU"
   --wbf_skip_box_thr "$WBF_SKIP_BOX_THR"
@@ -178,6 +180,15 @@ VAL_ARGS=(
   --name "$NAME"
 )
 
+if [[ ${#ENSEMBLE_BRANCHES_ARR[@]} -gt 0 ]]; then
+  VAL_ARGS+=(--ensemble_branches "${ENSEMBLE_BRANCHES_ARR[@]}")
+else
+  VAL_ARGS+=(--ensemble_branches "")
+fi
+if [[ -n "${FUSION_WEIGHTS// }" ]]; then
+  read -r -a FUSION_W_ARR <<< "$FUSION_WEIGHTS"
+  VAL_ARGS+=(--fusion_weights "${FUSION_W_ARR[@]}")
+fi
 if [[ -n "$SEED" ]]; then VAL_ARGS+=(--seed "$SEED"); fi
 if [[ -n "$ATTACK_WEIGHTS" ]]; then VAL_ARGS+=(--attack_weights "$ATTACK_WEIGHTS"); fi
 if [[ -n "$IMAGE_LIST" ]]; then VAL_ARGS+=(--image_list "$IMAGE_LIST"); fi
