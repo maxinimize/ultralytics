@@ -28,12 +28,8 @@ from ultralytics.utils.checks import check_imgsz
 from ultralytics.utils.torch_utils import select_device, unwrap_model
 
 
-def parse_args(args=None):
-    """Parse CLI options for Unified FGD + STN Defense validation."""
-    parser = argparse.ArgumentParser(
-        description="Unified FGD + STN Defense Validation across E1-E5 preprocessing modes and adversarial attacks."
-    )
-
+def add_shared_eval_args(parser: argparse.ArgumentParser) -> None:
+    """Register shared model, attack, and detector evaluation CLI arguments."""
     # Model and Defense Checkpoints
     parser.add_argument(
         "--weights",
@@ -58,34 +54,11 @@ def parse_args(args=None):
 
     # Dataset Settings
     parser.add_argument(
-        "--data",
-        required=True,
-        help="Dataset YAML file path (e.g. coco_train_traffic5k_test.yaml).",
-    )
-    parser.add_argument(
-        "--split",
-        choices=["val", "test"],
-        default="val",
-        help="Dataset evaluation split (default: val).",
-    )
-    parser.add_argument(
         "--classes",
         nargs="+",
         type=int,
         default=None,
         help="Filter dataset by specific class IDs (e.g. --classes 0 1 2 3).",
-    )
-
-    # Preprocessing Modes (E1 - E5)
-    parser.add_argument(
-        "--modes",
-        "--mode",
-        nargs="+",
-        default=["all"],
-        help=(
-            "Preprocessing mode(s) to evaluate: 'all' (E1-E5), or any subset of "
-            "['none', 'fgd', 'stn', 'fgd_stn', 'stn_fgd']. Also supports aliases E1-E5."
-        ),
     )
 
     # Attack Selection
@@ -101,90 +74,31 @@ def parse_args(args=None):
     )
 
     # Worst-of-K Attack Parameters
+    parser.add_argument("--worstk_k", type=int, default=10, help="Worst-of-k candidate sample count (default: 10).")
     parser.add_argument(
-        "--worstk_k",
-        type=int,
-        default=10,
-        help="Worst-of-k candidate sample count (default: 10).",
+        "--degrees", type=float, default=30.0, help="Worst-of-k maximum rotation degrees (default: 30.0)."
     )
     parser.add_argument(
-        "--degrees",
-        type=float,
-        default=30.0,
-        help="Worst-of-k maximum rotation degrees (default: 30.0).",
-    )
-    parser.add_argument(
-        "--translate",
-        type=float,
-        default=0.10,
-        help="Worst-of-k maximum translation ratio (default: 0.10).",
+        "--translate", type=float, default=0.10, help="Worst-of-k maximum translation ratio (default: 0.10)."
     )
 
     # PGD Attack Parameters
     parser.add_argument(
-        "--pgd_eps",
-        type=float,
-        default=8.0 / 255.0,
-        help="PGD attack epsilon bound in [0, 1] (default: 8/255).",
+        "--pgd_eps", type=float, default=8.0 / 255.0, help="PGD attack epsilon bound in [0, 1] (default: 8/255)."
     )
-    parser.add_argument(
-        "--pgd_lr",
-        type=float,
-        default=2.0 / 255.0,
-        help="PGD attack step size (default: 2/255).",
-    )
-    parser.add_argument(
-        "--pgd_iters",
-        type=int,
-        default=5,
-        help="PGD attack iteration count (default: 5).",
-    )
+    parser.add_argument("--pgd_lr", type=float, default=2.0 / 255.0, help="PGD attack step size (default: 2/255).")
+    parser.add_argument("--pgd_iters", type=int, default=5, help="PGD attack iteration count (default: 5).")
 
     # BIM Attack Parameters
-    parser.add_argument(
-        "--bim_eps",
-        type=float,
-        default=8.0 / 255.0,
-        help="BIM attack epsilon bound (default: 8/255).",
-    )
-    parser.add_argument(
-        "--bim_lr",
-        type=float,
-        default=2.0 / 255.0,
-        help="BIM attack step size (default: 2/255).",
-    )
-    parser.add_argument(
-        "--bim_iters",
-        type=int,
-        default=5,
-        help="BIM attack iteration count (default: 5).",
-    )
+    parser.add_argument("--bim_eps", type=float, default=8.0 / 255.0, help="BIM attack epsilon bound (default: 8/255).")
+    parser.add_argument("--bim_lr", type=float, default=2.0 / 255.0, help="BIM attack step size (default: 2/255).")
+    parser.add_argument("--bim_iters", type=int, default=5, help="BIM attack iteration count (default: 5).")
 
     # MIM Attack Parameters
-    parser.add_argument(
-        "--mim_eps",
-        type=float,
-        default=8.0 / 255.0,
-        help="MIM attack epsilon bound (default: 8/255).",
-    )
-    parser.add_argument(
-        "--mim_lr",
-        type=float,
-        default=2.0 / 255.0,
-        help="MIM attack step size (default: 2/255).",
-    )
-    parser.add_argument(
-        "--mim_iters",
-        type=int,
-        default=5,
-        help="MIM attack iteration count (default: 5).",
-    )
-    parser.add_argument(
-        "--mim_decay",
-        type=float,
-        default=1.0,
-        help="MIM momentum decay factor (default: 1.0).",
-    )
+    parser.add_argument("--mim_eps", type=float, default=8.0 / 255.0, help="MIM attack epsilon bound (default: 8/255).")
+    parser.add_argument("--mim_lr", type=float, default=2.0 / 255.0, help="MIM attack step size (default: 2/255).")
+    parser.add_argument("--mim_iters", type=int, default=5, help="MIM attack iteration count (default: 5).")
+    parser.add_argument("--mim_decay", type=float, default=1.0, help="MIM momentum decay factor (default: 1.0).")
 
     # Inference and Evaluation Settings
     parser.add_argument("--batch", type=int, default=8, help="Validation batch size (default: 8).")
@@ -194,24 +108,48 @@ def parse_args(args=None):
     parser.add_argument("--conf", type=float, default=0.001, help="Confidence threshold (default: 0.001).")
     parser.add_argument("--iou", type=float, default=0.6, help="NMS IoU threshold (default: 0.6).")
     parser.add_argument("--max_det", type=int, default=300, help="Maximum detections per image (default: 300).")
+
+
+def parse_args(args=None):
+    """Parse CLI options for Unified FGD + STN Defense validation."""
+    parser = argparse.ArgumentParser(
+        description="Unified FGD + STN Defense Validation across E1-E5 preprocessing modes and adversarial attacks."
+    )
+    add_shared_eval_args(parser)
+
+    parser.add_argument(
+        "--data",
+        required=True,
+        help="Dataset YAML file path (e.g. coco_train_traffic5k_test.yaml).",
+    )
+    parser.add_argument(
+        "--split",
+        choices=["val", "test"],
+        default="val",
+        help="Dataset evaluation split (default: val).",
+    )
+    parser.add_argument(
+        "--modes",
+        "--mode",
+        nargs="+",
+        default=["all"],
+        help=(
+            "Preprocessing mode(s) to evaluate: 'all' (E1-E5), or any subset of "
+            "['none', 'fgd', 'stn', 'fgd_stn', 'stn_fgd']. Also supports aliases E1-E5."
+        ),
+    )
     parser.add_argument(
         "--seed",
         type=int,
         default=None,
         help="Reproducibility random seed for data sampling and attacks (default: inherited from cfg/default.yaml).",
     )
-
-    # Output and Logging Settings
     parser.add_argument(
         "--project",
         default="runs/val_fgd_stn",
         help="Project directory for saving validation results (default: runs/val_fgd_stn).",
     )
-    parser.add_argument(
-        "--name",
-        default="exp",
-        help="Experiment name (default: exp).",
-    )
+    parser.add_argument("--name", default="exp", help="Experiment name (default: exp).")
     parser.add_argument(
         "--save_json",
         action="store_true",
@@ -222,14 +160,26 @@ def parse_args(args=None):
     return parser.parse_args(args)
 
 
-def resolve_models_and_pipeline(args, device: torch.device):
+def resolve_models_and_pipeline(
+    args,
+    device: torch.device,
+    *,
+    allow_identity_fallback: bool = True,
+    require_fgd: bool = False,
+    require_stn: bool = False,
+):
     """Load detector, attack model, and unified defense pipeline."""
+    if require_fgd and (not args.fgd_weights or str(args.fgd_weights).strip().lower() in {"", "none", "false"}):
+        raise ValueError("A valid --fgd_weights checkpoint is required (identity fallback is disabled).")
+    if require_stn and (not args.stn_weights or str(args.stn_weights).strip().lower() in {"", "none", "false"}):
+        raise ValueError("A valid --stn_weights checkpoint is required (identity fallback is disabled).")
+
     # 1. Initialize Unified Defense Pipeline
     pipeline, meta = build_fgd_stn_pipeline(
         fgd_weights=args.fgd_weights,
         stn_weights=args.stn_weights,
         device=device,
-        allow_identity_fallback=True,
+        allow_identity_fallback=allow_identity_fallback,
         max_degrees=args.degrees * 1.5,
         max_translate=args.translate * 1.5,
     )
@@ -378,17 +328,17 @@ def main():
     save_dir.mkdir(parents=True, exist_ok=True)
 
     # 5. Initialize validator
-    validator_args = dict(
-        task="detect",
-        conf=args.conf,
-        iou=args.iou,
-        max_det=args.max_det,
-        classes=args.classes,
-        imgsz=imgsz,
-        split=args.split,
-        data=args.data,
-        save_json=args.save_json,
-    )
+    validator_args = {
+        "task": "detect",
+        "conf": args.conf,
+        "iou": args.iou,
+        "max_det": args.max_det,
+        "classes": args.classes,
+        "imgsz": imgsz,
+        "split": args.split,
+        "data": args.data,
+        "save_json": args.save_json,
+    }
     validator = UnifiedFGDSTNValidator(
         dataloader=dataloader,
         save_dir=save_dir,

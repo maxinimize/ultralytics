@@ -7,7 +7,7 @@ import csv
 import json
 from copy import copy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -31,9 +31,9 @@ from ultralytics.utils import LOGGER, TQDM, ops
 from ultralytics.utils.metrics import DetMetrics, ap_per_class, box_iou
 from ultralytics.utils.nms import non_max_suppression
 
-SUPPORTED_ATTACKS: Tuple[str, ...] = ("clean", "pgd", "bim", "mim", "worstk")
+SUPPORTED_ATTACKS: tuple[str, ...] = ("clean", "pgd", "bim", "mim", "worstk")
 
-ATTACK_ALIASES: Dict[str, str] = {
+ATTACK_ALIASES: dict[str, str] = {
     "raw": "clean",
     "none": "clean",
     "clean_baseline": "clean",
@@ -88,9 +88,9 @@ class UnifiedFGDSTNValidator(BaseValidator):
     def __init__(
         self,
         dataloader=None,
-        save_dir: Optional[Path] = None,
-        args: Optional[dict] = None,
-        _callbacks: Optional[dict] = None,
+        save_dir: Path | None = None,
+        args: dict | None = None,
+        _callbacks: dict | None = None,
     ) -> None:
         """Initialize UnifiedFGDSTNValidator.
 
@@ -106,18 +106,18 @@ class UnifiedFGDSTNValidator(BaseValidator):
         self.niou = self.iouv.numel()
         self.metrics = DetMetrics()
 
-        self.guidance_model: Optional[nn.Module] = None
-        self.attack_model: Optional[nn.Module] = None
-        self.pipeline: Optional[FGDSTNPipeline] = None
-        self.attackers: Dict[str, Any] = {}
+        self.guidance_model: nn.Module | None = None
+        self.attack_model: nn.Module | None = None
+        self.pipeline: FGDSTNPipeline | None = None
+        self.attackers: dict[str, Any] = {}
 
         # Internal metric tracking structures
-        self.mode_stats: Dict[str, Dict[str, List[torch.Tensor]]] = {}
-        self.mode_seen: Dict[str, int] = {}
-        self.mode_diagnostics: Dict[str, Dict[str, List[float]]] = {}
-        self.attack_diagnostics: Dict[str, Dict[str, int]] = {}
+        self.mode_stats: dict[str, dict[str, list[torch.Tensor]]] = {}
+        self.mode_seen: dict[str, int] = {}
+        self.mode_diagnostics: dict[str, dict[str, list[float]]] = {}
+        self.attack_diagnostics: dict[str, dict[str, int]] = {}
 
-    def postprocess(self, preds: Any) -> List[torch.Tensor]:
+    def postprocess(self, preds: Any) -> list[torch.Tensor]:
         """Perform Non-Maximum Suppression (NMS) on detector predictions.
 
         Args:
@@ -166,7 +166,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         self.mode_seen = {m: 0 for m in modes}
         self.mode_diagnostics = {m: {"geom_error": [], "masked_recon": []} for m in modes}
 
-    def update_mode_metrics(self, mode: str, preds: List[torch.Tensor], batch: dict) -> None:
+    def update_mode_metrics(self, mode: str, preds: list[torch.Tensor], batch: dict) -> None:
         """Update detection statistics for a specific preprocessing mode.
 
         Args:
@@ -230,7 +230,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
 
     def generate_attacked_batch(
         self, attack: str, batch: dict, batch_i: int = -1, return_stats: bool = False
-    ) -> dict | Tuple[dict, Tuple[int, int, int, int]]:
+    ) -> dict | tuple[dict, tuple[int, int, int, int]]:
         """Generate adversarial sample batch once, independent of defense preprocessing.
 
         Preserves existing Worst-of-K ground-truth transformations while ensuring
@@ -334,7 +334,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
 
         raise ValueError(f"Unsupported attack: {attack}")
 
-    def compute_mode_metrics(self, mode: str) -> Dict[str, float]:
+    def compute_mode_metrics(self, mode: str) -> dict[str, float]:
         """Compute final mAP50 and mAP50-95 for a specific mode from accumulated statistics.
 
         Args:
@@ -394,7 +394,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         attack: str,
         modes: Sequence[str],
         seed: int = 0,
-    ) -> Dict[str, Dict[str, float]]:
+    ) -> dict[str, dict[str, float]]:
         """Run single-pass dataloader evaluation across all selected modes for one attack.
 
         Generates or samples attacked batches once, evaluating all modes on the exact same inputs.
@@ -417,25 +417,15 @@ class UnifiedFGDSTNValidator(BaseValidator):
         with isolate_rng(seed=int(seed), attackers=atks, dataloader=dl):
             return self._execute_run_eval_for_attack(attack, modes, seed=seed)
 
-    def _execute_run_eval_for_attack(
-        self,
-        attack: str,
-        modes: Sequence[str],
-        seed: int = 0,
-    ) -> Dict[str, Dict[str, float]]:
-        # Ensure reproducibility
-        torch.manual_seed(int(seed))
-        np.random.seed(int(seed))
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(int(seed))
-
-        # 1. Attacker availability verification
+    def _verify_attack_ready(self, attack: str, seed: int = 0) -> None:
+        """Verify attacker configuration and reset per-attack deterministic state."""
         if attack == "clean":
-            pass
-        elif attack in {"pgd", "bim", "mim"}:
+            return
+        if attack in {"pgd", "bim", "mim"}:
             if self.attackers.get(attack) is None:
                 raise ValueError(f"Requested attack '{attack}' has no attacker configured.")
-        elif attack == "worstk":
+            return
+        if attack == "worstk":
             wk_att = self.attackers.get("worstk")
             if wk_att is None or not callable(getattr(wk_att, "forward_batch", None)):
                 raise ValueError("Requested attack 'worstk' has no attacker or is missing forward_batch.")
@@ -443,74 +433,81 @@ class UnifiedFGDSTNValidator(BaseValidator):
                 wk_att.reset_seed(int(seed))
             elif hasattr(wk_att, "_generator"):
                 wk_att._generator.manual_seed(int(seed))
-        else:
-            raise ValueError(f"Unsupported attack: {attack}")
+            return
+        raise ValueError(f"Unsupported attack: {attack}")
 
-        self.attack_diagnostics[attack] = {"seen": 0, "generated": 0, "skipped_no_target": 0, "failed": 0}
-        self._reset_mode_stats(modes)
-        desc = f"Evaluating [{attack.upper()}] across modes ({', '.join(modes)})"
-        bar = TQDM(self.dataloader, desc=desc, total=len(self.dataloader))
+    def _prepare_attacked_batch(
+        self, attack: str, raw_batch: dict, batch_i: int
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Move raw batch to device, scale to [0, 1], and generate adversarial samples once."""
+        batch: dict[str, Any] = {}
+        for k, v in raw_batch.items():
+            batch[k] = v.to(self.device) if isinstance(v, torch.Tensor) else v
 
-        for batch_i, raw_batch in enumerate(bar):
-            # Move batch tensors to device
-            batch: Dict[str, Any] = {}
-            for k, v in raw_batch.items():
-                if isinstance(v, torch.Tensor):
-                    batch[k] = v.to(self.device)
-                else:
-                    batch[k] = v
+        batch["img"] = batch["img"].float() / 255.0
+        batch["clean_img"] = batch["img"].clone()
 
-            # Preprocess to float in [0, 1]
-            batch["img"] = batch["img"].float() / 255.0
-            batch["clean_img"] = batch["img"].clone()
+        try:
+            att_batch, (b_seen, b_gen, b_skip, b_fail) = self.generate_attacked_batch(
+                attack, batch, batch_i=batch_i, return_stats=True
+            )
+        except Exception as e:
+            self.attack_diagnostics[attack]["failed"] += batch["img"].shape[0]
+            LOGGER.error(f"[{attack.upper()}] Generation failed at batch {batch_i}: {e}")
+            raise
 
-            # 1. Generate attacked batch ONCE per batch (independent of defense mode)
-            try:
-                att_batch, (b_seen, b_gen, b_skip, b_fail) = self.generate_attacked_batch(
-                    attack, batch, batch_i=batch_i, return_stats=True
-                )
-            except Exception as e:
-                self.attack_diagnostics[attack]["failed"] += batch["img"].shape[0]
-                LOGGER.error(f"[{attack.upper()}] Generation failed at batch {batch_i}: {e}")
-                raise
+        self.attack_diagnostics[attack]["seen"] += b_seen
+        self.attack_diagnostics[attack]["generated"] += b_gen
+        self.attack_diagnostics[attack]["skipped_no_target"] += b_skip
+        self.attack_diagnostics[attack]["failed"] += b_fail
+        if b_fail > 0:
+            raise RuntimeError(f"[{attack.upper()}] Generation recorded failures at batch {batch_i}")
 
-            self.attack_diagnostics[attack]["seen"] += b_seen
-            self.attack_diagnostics[attack]["generated"] += b_gen
-            self.attack_diagnostics[attack]["skipped_no_target"] += b_skip
-            self.attack_diagnostics[attack]["failed"] += b_fail
-            if b_fail > 0:
-                raise RuntimeError(f"[{attack.upper()}] Generation recorded failures at batch {batch_i}")
+        return batch, att_batch
 
-            _, _, h, w = att_batch["img"].shape
-            gt_matrix = att_batch.get("gt_matrix")
+    def _evaluate_single_branch_mode(
+        self,
+        mode: str,
+        att_batch: dict,
+        clean_img: torch.Tensor,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor | None]:
+        """Run one preprocessing mode + detector + optional STN unwarping and diagnostics."""
+        _, _, h, w = att_batch["img"].shape
+        gt_matrix = att_batch.get("gt_matrix")
+        img_in = att_batch["img"].clone()
 
-            # 2. Sequential evaluation across all selected defense modes
-            for mode in modes:
-                # Clone attacked image tensor to isolate pipeline modifications
-                img_in = att_batch["img"].clone()
+        with torch.no_grad():
+            processed_img, pred_matrix = self.pipeline.forward(img_in, mode=mode)
+            preds_raw = self.guidance_model(processed_img, augment=False)
+            preds = self.postprocess(preds_raw)
 
-                with torch.no_grad():
-                    processed_img, pred_matrix = self.pipeline.forward(img_in, mode=mode)
-                    preds_raw = self.guidance_model(processed_img, augment=False)
-                    preds = self.postprocess(preds_raw)
+            if pred_matrix is not None:
+                preds = self.pipeline.unwarp_predictions(preds, pred_matrix, height=h, width=w, clip=True)
 
-                    # Unwarp bounding boxes if STN rectification was applied
-                    if pred_matrix is not None:
-                        preds = self.pipeline.unwarp_predictions(preds, pred_matrix, height=h, width=w, clip=True)
+                if gt_matrix is not None and mode in self.mode_diagnostics:
+                    g_err = compute_control_points_loss(pred_matrix, gt_matrix, height=h, width=w)
+                    self.mode_diagnostics[mode]["geom_error"].append(g_err.item())
 
-                        # Record STN geometry diagnostics if Worst-of-K ground-truth matrix is present
-                        if gt_matrix is not None:
-                            g_err = compute_control_points_loss(pred_matrix, gt_matrix, height=h, width=w)
-                            self.mode_diagnostics[mode]["geom_error"].append(g_err.item())
+                    mask = compute_validity_mask(gt_matrix, pred_matrix, height=h, width=w)
+                    r_loss = compute_masked_recon_loss(processed_img, clean_img, mask)
+                    self.mode_diagnostics[mode]["masked_recon"].append(r_loss.item())
 
-                            mask = compute_validity_mask(gt_matrix, pred_matrix, height=h, width=w)
-                            r_loss = compute_masked_recon_loss(processed_img, batch["clean_img"], mask)
-                            self.mode_diagnostics[mode]["masked_recon"].append(r_loss.item())
+        return preds, processed_img, pred_matrix
 
-                # Update metrics comparing predictions with ground truth boxes
-                self.update_mode_metrics(mode, preds, att_batch)
+    def _evaluate_batch_modes(
+        self,
+        attack: str,
+        modes: Sequence[str],
+        batch: dict,
+        att_batch: dict,
+    ) -> None:
+        """Evaluate all requested single-branch modes sequentially on the attacked batch."""
+        for mode in modes:
+            preds, _, _ = self._evaluate_single_branch_mode(mode, att_batch, batch["clean_img"])
+            self.update_mode_metrics(mode, preds, att_batch)
 
-        # Integrity check and diagnostics reporting
+    def _verify_attack_diagnostics(self, attack: str) -> None:
+        """Verify attack generation integrity for an evaluated attack."""
         diag = self.attack_diagnostics[attack]
         LOGGER.info(
             f"[{attack.upper()}] Diagnostics: seen={diag['seen']}, generated={diag['generated']}, "
@@ -527,8 +524,35 @@ class UnifiedFGDSTNValidator(BaseValidator):
                 f"generated={diag['generated']}, skipped={diag['skipped_no_target']}, failed={diag['failed']}."
             )
 
+    def _execute_run_eval_for_attack(
+        self,
+        attack: str,
+        modes: Sequence[str],
+        seed: int = 0,
+    ) -> dict[str, dict[str, float]]:
+        # Ensure reproducibility
+        torch.manual_seed(int(seed))
+        np.random.seed(int(seed))
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(int(seed))
+
+        # 1. Attacker availability verification
+        self._verify_attack_ready(attack, seed=seed)
+
+        self.attack_diagnostics[attack] = {"seen": 0, "generated": 0, "skipped_no_target": 0, "failed": 0}
+        self._reset_mode_stats(modes)
+        desc = f"Evaluating [{attack.upper()}] across modes ({', '.join(modes)})"
+        bar = TQDM(self.dataloader, desc=desc, total=len(self.dataloader))
+
+        for batch_i, raw_batch in enumerate(bar):
+            batch, att_batch = self._prepare_attacked_batch(attack, raw_batch, batch_i)
+            self._evaluate_batch_modes(attack, modes, batch, att_batch)
+
+        # Integrity check and diagnostics reporting
+        self._verify_attack_diagnostics(attack)
+
         # Compute detection mAP for each mode
-        attack_results: Dict[str, Dict[str, float]] = {}
+        attack_results: dict[str, dict[str, float]] = {}
         for mode in modes:
             m_res = self.compute_mode_metrics(mode)
             attack_results[mode] = m_res
@@ -544,7 +568,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         modes: Sequence[str] | str = "all",
         attacks: Sequence[str] | str = "all",
         seed: int = 0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Orchestrate evaluation across specified preprocessing modes and attacks with RNG isolation.
 
         Args:
@@ -571,7 +595,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         modes: Sequence[str] | str = "all",
         attacks: Sequence[str] | str = "all",
         seed: int = 0,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         # Resolve modes
         if isinstance(modes, str):
             if modes.strip().lower() == "all":
@@ -632,7 +656,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         if self.pipeline.stn is not None:
             self.pipeline.stn.eval().requires_grad_(False)
 
-        raw_results: Dict[str, Dict[str, Dict[str, float]]] = {}
+        raw_results: dict[str, dict[str, dict[str, float]]] = {}
         for attack in sel_attacks:
             LOGGER.info(f"\n{'=' * 70}\nRunning Attack Suite: {attack.upper()}\n{'=' * 70}")
             att_res = self.run_eval_for_attack(attack, sel_modes, seed=seed)
@@ -652,10 +676,10 @@ class UnifiedFGDSTNValidator(BaseValidator):
 
     def build_summary(
         self,
-        raw_results: Dict[str, Dict[str, Dict[str, float]]],
-        modes: List[str],
-        attacks: List[str],
-    ) -> Dict[str, Any]:
+        raw_results: dict[str, dict[str, dict[str, float]]],
+        modes: list[str],
+        attacks: list[str],
+    ) -> dict[str, Any]:
         """Consolidate nested results into structured summary and comparison tables.
 
         Args:
@@ -666,11 +690,11 @@ class UnifiedFGDSTNValidator(BaseValidator):
         Returns:
             Dict[str, Any]: Comprehensive summary dictionary.
         """
-        flat_results: Dict[str, float] = {}
-        mode_table: List[Dict[str, Any]] = []
+        flat_results: dict[str, float] = {}
+        mode_table: list[dict[str, Any]] = []
 
         for m in modes:
-            row: Dict[str, Any] = {
+            row: dict[str, Any] = {
                 "mode": m,
                 "description": MODE_DESCRIPTIONS.get(m, m),
             }
@@ -697,7 +721,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
             "attack_diagnostics": getattr(self, "attack_diagnostics", {}),
         }
 
-    def print_summary_table(self, summary: Dict[str, Any]) -> None:
+    def print_summary_table(self, summary: dict[str, Any]) -> None:
         """Format and log an ASCII comparison table of E1-E5 across evaluated attacks.
 
         Args:
@@ -731,7 +755,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
 
         LOGGER.info("=" * 95 + "\n")
 
-    def export_results(self, summary: Dict[str, Any]) -> None:
+    def export_results(self, summary: dict[str, Any]) -> None:
         """Save results to CSV and JSON formats in self.save_dir.
 
         Args:
@@ -752,7 +776,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         if mode_table:
             fieldnames = []
             for row in mode_table:
-                for k in row.keys():
+                for k in row:
                     if k not in fieldnames:
                         fieldnames.append(k)
             with open(csv_path, "w", newline="", encoding="utf-8") as f:
@@ -786,7 +810,7 @@ class UnifiedFGDSTNValidator(BaseValidator):
         modes: Sequence[str] | str = "all",
         attacks: Sequence[str] | str = "all",
         seed: int | None = None,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Callable interface matching Ultralytics validator calling convention.
 
         Args:
